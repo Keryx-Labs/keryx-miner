@@ -4,7 +4,7 @@ use log::LevelFilter;
 use crate::Error;
 
 #[derive(Parser, Debug)]
-#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: MiniCPM-V-4.7-35B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      Qwen3.5-9B-abliterated (Q8_0) — 12GB+ VRAM\n  (default)    MiniCPM-V-4.7-35B-A3B-abliterated (IQ3_XXS) — 16GB+ VRAM\n  --high       Gemma-4-31B (Q4_K_M) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q6_K) — 32GB+ VRAM\n  --ultra      GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --very-ultra DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
+#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: Gemma-4-26B-A4B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      Qwen3.5-9B-abliterated (Q8_0) — 12GB+ VRAM\n  (default)    Gemma-4-26B-A4B-abliterated (IQ4_XS) — 16GB+ VRAM\n  --high       Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q6_K) — 32GB+ VRAM\n  --ultra      GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --very-ultra DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
 pub struct Opt {
     // ── Inference ─────────────────────────────────────────────────────
 
@@ -26,7 +26,7 @@ pub struct Opt {
 
     #[clap(
         long = "high",
-        help = "Model tier 3: Gemma-4-31B (Q4_K_M) — 24GB+ VRAM",
+        help = "Model tier 3: Inkling-2-Mini (Q5_K) — 24GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "light", "very-high", "ultra", "very-ultra"]
     )]
