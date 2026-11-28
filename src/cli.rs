@@ -4,13 +4,13 @@ use log::LevelFilter;
 use crate::Error;
 
 #[derive(Parser, Debug)]
-#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nUncensored model tiers — one model per tier (default: Gemma-4-12B):\n  --very-light Qwen3.5-9B-abliterated (Q5_K_M) — 8GB+ VRAM, smallest tier\n  --light      GLM-4-9B (Q6_K) — 12GB+ VRAM\n  (default)    Gemma-4-12B-abliterated (Q6_K) — 16GB+ VRAM\n  --high       Qwen3.8-27B (Q4_K) — 24GB+ VRAM (Qwen3.6-27B before H14)\n  --very-high  Kimi-Linear-48B (Q4_K_M) — 32GB+ VRAM", term_width = 0)]
+#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: MiniCPM-V-4.7-35B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      Qwen3.5-9B-abliterated (Q8_0) — 12GB+ VRAM\n  (default)    MiniCPM-V-4.7-35B-A3B-abliterated (IQ3_XXS) — 16GB+ VRAM\n  --high       Gemma-4-31B (Q4_K_M) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q6_K) — 32GB+ VRAM\n  --ultra      GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --very-ultra DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
 pub struct Opt {
     // ── Inference ─────────────────────────────────────────────────────
 
     #[clap(
         long = "very-light",
-        help = "Model tier: Qwen3.5-9B-abliterated (Q5_K_M) — 8GB+ GPU, smallest tier",
+        help = "Model tier 0: Kev-4B (Q8_0) — 8GB+ VRAM, decision model",
         help_heading = "Inference",
         conflicts_with_all = &["light", "high", "very-high", "ultra", "very-ultra"]
     )]
@@ -18,7 +18,7 @@ pub struct Opt {
 
     #[clap(
         long = "light",
-        help = "Model tier: GLM-4-9B (Q6_K) — 12GB+ VRAM",
+        help = "Model tier 1: Qwen3.5-9B-abliterated (Q8_0) — 12GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "high", "very-high", "ultra", "very-ultra"]
     )]
@@ -26,7 +26,7 @@ pub struct Opt {
 
     #[clap(
         long = "high",
-        help = "Model tier: Qwen3.8-27B (Q4_K) — 24GB+ VRAM (Qwen3.6-27B before H14)",
+        help = "Model tier 3: Gemma-4-31B (Q4_K_M) — 24GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "light", "very-high", "ultra", "very-ultra"]
     )]
@@ -34,7 +34,7 @@ pub struct Opt {
 
     #[clap(
         long = "very-high",
-        help = "Model tier: Kimi-Linear-48B (Q4_K_M) — 32GB+ VRAM",
+        help = "Model tier 4: Qwen3.8-27B-TURBO (Q6_K) — 32GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "light", "high", "ultra", "very-ultra"]
     )]
@@ -42,7 +42,7 @@ pub struct Opt {
 
     #[clap(
         long = "ultra",
-        help = "Model tier: GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM, from H18",
+        help = "Model tier 5: GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "light", "high", "very-high", "very-ultra"]
     )]
@@ -50,7 +50,7 @@ pub struct Opt {
 
     #[clap(
         long = "very-ultra",
-        help = "Model tier: DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM, from H18",
+        help = "Model tier 6: DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM",
         help_heading = "Inference",
         conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra"]
     )]

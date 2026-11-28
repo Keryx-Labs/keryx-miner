@@ -43,6 +43,9 @@ pub struct ChainCtx {
     pub n_comp: u32,
     /// Leaves per position of the streams after each n-gram lookup, after the selection leaves.
     pub n_engram: u32,
+    /// Leaves per position of the MoE output of each slot, after the n-gram leaves (block-residual
+    /// models, whose FFN output goes through a convolution before its residual addition); 0 = none.
+    pub n_moe_out: u32,
 }
 /// Relative tolerance of a residual addition, per element.
 pub const EPS_RESID: f64 = 1e-6;
@@ -68,6 +71,11 @@ pub fn router_leaf(n_products: u64, n_layers: u64, layer: u64) -> u64 {
 /// Leaf index of a residual of `layer`.
 pub fn resid_leaf(n_products: u64, layer: u64, kind: Resid) -> u64 {
     2 * n_products + 2 * layer + if kind == Resid::Attn { 0 } else { 1 }
+}
+
+/// Leaf index of the MoE output of slot `layer`.
+pub fn moe_out_leaf(n_products: u64, ctx: &ChainCtx, layer: u64) -> u64 {
+    2 * n_products + 2 * ctx.n_layers as u64 + n_router(ctx) + ctx.n_sel as u64 + ctx.n_engram as u64 + layer
 }
 
 /// Leaf index of the meta leaf.
@@ -289,7 +297,7 @@ pub const fn sel_leaf(n_products: u64, n_layers: u64, n_router: u64, i: u64) -> 
 /// Leaf layout of a stage-2 position consuming `tok`.
 pub fn shape(tier: &TierCtx, ctx: &ChainCtx, tok: u32) -> PosShape {
     let n_layers = ctx.n_layers as u64;
-    let n_sel = ctx.n_sel as u64 + ctx.n_engram as u64;
+    let n_sel = ctx.n_sel as u64 + ctx.n_engram as u64 + ctx.n_moe_out as u64;
     PosShape {
         n_leaves: n_pos_leaves(tier.n_products, n_layers, n_router(ctx)) + n_sel,
         meta_index: meta_leaf(tier.n_products, n_layers, n_router(ctx)) + n_sel,
@@ -617,7 +625,13 @@ pub fn verify_chain_point_half(
         }
         (manifest::LINK_GLU, LinkOpening::Source { src, y, ids: Some(ids) }) if o.input.n_exp > 1 => {
             let se = open_entry(tier, src, pl.src as u64)?;
-            if se.glu_form != manifest::FORM_PAIR_GATE || se.n_exp != o.input.n_exp || se.m != k {
+            // the GLU output of a gate/up pair has the gate's rows, of a fused gate/up product half of them
+            let m_out = match se.glu_form {
+                manifest::FORM_PAIR_GATE => se.m,
+                manifest::FORM_SPLIT => se.m / 2,
+                _ => return Err(Fail::Manifest),
+            };
+            if se.n_exp != o.input.n_exp || m_out != k {
                 return Err(Fail::Manifest);
             }
             let n_used = ctx.n_used as u64;
@@ -727,9 +741,191 @@ pub fn verify_chain_point_half(
             };
             fragment_link(&p.x, o.layout, k as usize, &rms_scaled(&x, ctx.eps, 1.0), &w, b0, n)?;
         }
+        (manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD, LinkOpening::Mix { layer: le, states, query, norm, ctrl })
+            if o.input.n_exp == 1 || pl.link == manifest::LINK_MIX_FFN =>
+        {
+            let slot = if pl.link == manifest::LINK_MIX_HEAD { pl.src } else { pl.layer };
+            if slot >= ctx.n_layers {
+                return Err(Fail::Manifest);
+            }
+            let lp = match open_entry(tier, le, ctx.layer_base as u64 + slot as u64)?.chain {
+                Chain::Layer(ll) if ll.layer == slot => ll.looped.ok_or(Fail::Manifest)?,
+                _ => return Err(Fail::Manifest),
+            };
+            let which = match pl.link {
+                manifest::LINK_MIX_ATTN if pl.src < 3 => pl.src as usize,
+                manifest::LINK_MIX_FFN => 3,
+                manifest::LINK_LOOP_CTRL if (pl.src as usize) < manifest::LOOP_CTRLS => pl.src as usize,
+                manifest::LINK_MIX_HEAD if lp.out_query != manifest::NONE => 4,
+                _ => return Err(Fail::Manifest),
+            };
+            let xs = if o.input.n_exp > 1 {
+                let x_one = crate::verify::x_len(k, o.layout) as usize;
+                p.x.get(o.slot as usize * x_one..(o.slot as usize + 1) * x_one).ok_or(Fail::Shape)?
+            } else {
+                &p.x[..]
+            };
+            let (x, msg) = mix_input(tier, ctx, &o.pos_root, &shape, tok, if pl.link == manifest::LINK_LOOP_CTRL { k / 2 } else { k }, slot, &lp, which, states, query, ctrl.as_deref())?;
+            let (b0, n) = norm_fragment(link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)?, k);
+            if pl.link == manifest::LINK_LOOP_CTRL {
+                // the down product reads the normed input and message side by side
+                let msg = msg.ok_or(Fail::Shape)?;
+                if pl.norm != manifest::NONE || !matches!(norm, (_, r) if r == &Default::default()) || ctrl.as_ref().is_some_and(|c| !c.gain.bytes.is_empty() || !c.forget.bytes.is_empty()) {
+                    return Err(Fail::Shape);
+                }
+                let mut cat = rms_unit(&x);
+                cat.extend(rms_unit(&msg));
+                fragment_link(xs, o.layout, k as usize, &cat, &vec![1f32; ((n * 32).min(k - b0 * 32)) as usize], b0, n)?;
+            } else {
+                let x = match (msg, ctrl.as_deref()) {
+                    (None, _) => x,
+                    (Some(m), Some(c)) => {
+                        let c_ix = which.min(manifest::LOOP_CTRLS - 1);
+                        let (g_rank, f_rank) = (lp.ctrl_gain[c_ix] as u64, lp.ctrl_forget[c_ix] as u64);
+                        let g = whole_leaf(&o.pos_root, &shape, 2 * g_rank + 1, &c.gain, 4 * k)?;
+                        let f = whole_leaf(&o.pos_root, &shape, 2 * f_rank + 1, &c.forget, 4 * k)?;
+                        controlled(&x, &m, &g, &f).ok_or(Fail::Shape)?
+                    }
+                    _ => return Err(Fail::Shape),
+                };
+                let w = f32_weights(tier, norm, pl.norm, k, b0 * 32, (n * 32).min(k - b0 * 32))?;
+                let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+                fragment_link(xs, o.layout, k as usize, &rms_scaled(&x32, ctx.eps, 1.0), &w, b0, n)?;
+            }
+        }
         _ => return Err(Fail::Shape),
     }
     Ok(report)
+}
+
+/// Epsilon of the unweighted RMS normalizations inside a block-residual mix and a controller.
+pub const MIX_EPS: f64 = 1e-6;
+
+/// `v / sqrt(mean(v^2) + MIX_EPS)`.
+pub fn rms_unit(v: &[f64]) -> Vec<f64> {
+    let ms = v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64;
+    let inv = 1.0 / libm::sqrt(ms + MIX_EPS);
+    v.iter().map(|x| x * inv).collect()
+}
+
+/// Mix of `states` with query `q`: the states RMS-normalized, weighted by the softmax of their
+/// scaled dot products with `q`, summed.
+pub fn block_mix(states: &[Vec<f64>], q: &[f32]) -> Option<Vec<f64>> {
+    let k = q.len();
+    if states.is_empty() || states.iter().any(|s| s.len() != k) {
+        return None;
+    }
+    let normed: Vec<Vec<f64>> = states.iter().map(|s| rms_unit(s)).collect();
+    let inv = 1.0 / (k as f64).sqrt();
+    let scores: Vec<f64> = normed.iter().map(|s| s.iter().zip(q).map(|(a, &b)| a * b as f64).sum::<f64>() * inv).collect();
+    let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let w: Vec<f64> = scores.iter().map(|x| libm::exp(x - top)).collect();
+    let z: f64 = w.iter().sum();
+    Some((0..k).map(|j| normed.iter().zip(&w).map(|(s, wi)| s[j] * wi).sum::<f64>() / z).collect())
+}
+
+/// Pass controller: `x - tanh(forget) * x + tanh(gain) * msg`.
+pub fn controlled(x: &[f64], msg: &[f64], gain: &[f32], forget: &[f32]) -> Option<Vec<f64>> {
+    let k = x.len();
+    (msg.len() == k && gain.len() == k && forget.len() == k)
+        .then(|| (0..k).map(|j| x[j] - libm::tanh(forget[j] as f64) * x[j] + libm::tanh(gain[j] as f64) * msg[j]).collect())
+}
+
+/// A mix source: a slot output, a slot's attention-half residual, or the normed embedding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixSrc {
+    Out(u32),
+    Attn(u32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_state(tier: &TierCtx, ctx: &ChainCtx, lp: &manifest::LoopLinks, pos_root: &Hash, shape: &PosShape, tok: u32, k: u64, src: MixSrc, st: &crate::opening::MixState) -> Result<Vec<f64>, Fail> {
+    use crate::opening::MixState;
+    let np = tier.n_products;
+    let v = match (src, st) {
+        (MixSrc::Out(manifest::STATE_EMBD), MixState::Embd { embd, norm }) => {
+            let e = embedding(tier, ctx, embd, tok, k)?;
+            let w = f32_weights(tier, norm, lp.embd_norm, k, 0, k)?;
+            rms_norm(&e, &w, ctx.eps)
+        }
+        (MixSrc::Out(s), MixState::Leaf(b)) if s < ctx.n_layers => whole_leaf(pos_root, shape, resid_leaf(np, s as u64, Resid::Out), b, 4 * k)?.iter().map(|&x| x as f64).collect(),
+        (MixSrc::Attn(s), MixState::Leaf(b)) if s < ctx.n_layers => whole_leaf(pos_root, shape, resid_leaf(np, s as u64, Resid::Attn), b, 4 * k)?.iter().map(|&x| x as f64).collect(),
+        _ => return Err(Fail::Shape),
+    };
+    if !(RESID_RMS_MIN..=RESID_RMS_MAX).contains(&libm::sqrt(v.iter().map(|x| x * x).sum::<f64>() / k as f64)) {
+        return Err(Fail::Mismatch);
+    }
+    Ok(v)
+}
+
+/// The mixed input `j` of slot `slot` (0..3 attention, 3 FFN, 4 head) before its controller, and
+/// the controller's message when the slot has one.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn mix_input(
+    tier: &TierCtx,
+    ctx: &ChainCtx,
+    pos_root: &Hash,
+    shape: &PosShape,
+    tok: u32,
+    k: u64,
+    slot: u32,
+    lp: &manifest::LoopLinks,
+    which: usize,
+    states: &[crate::opening::MixState],
+    query: &(EntryOpening, ChunkRange),
+    ctrl: Option<&crate::opening::CtrlOpening>,
+) -> Result<(Vec<f64>, Option<Vec<f64>>), Fail> {
+    let (srcs, q_entry, q_row): (Vec<MixSrc>, u32, u64) = match which {
+        0..=2 => {
+            let mut v: Vec<MixSrc> = lp.blocks[..lp.n_blocks as usize].iter().map(|&b| MixSrc::Out(b)).collect();
+            v.push(MixSrc::Out(lp.prev));
+            (v, lp.attn_query, if lp.n_attn_query == 3 { which as u64 } else { 0 })
+        }
+        3 => {
+            let mut v: Vec<MixSrc> = lp.ffn_blocks().into_iter().map(MixSrc::Out).collect();
+            v.push(MixSrc::Attn(slot));
+            (v, lp.ffn_query, 0)
+        }
+        _ => {
+            let mut v: Vec<MixSrc> = lp.ffn_blocks().into_iter().map(MixSrc::Out).collect();
+            v.push(MixSrc::Out(slot));
+            (v, lp.out_query, 0)
+        }
+    };
+    if srcs.len() != states.len() || srcs.len() > manifest::MIX_MAX {
+        return Err(Fail::Shape);
+    }
+    let vals = srcs.iter().zip(states).map(|(&s, st)| mix_state(tier, ctx, lp, pos_root, shape, tok, k, s, st)).collect::<Result<Vec<_>, _>>()?;
+    let x = if q_entry == manifest::NONE {
+        // the first layer reads its input as is
+        if which > 2 || vals.len() != 1 || query != &Default::default() {
+            return Err(Fail::Shape);
+        }
+        vals.into_iter().next().unwrap()
+    } else {
+        if q_row >= open_entry(tier, &query.0, q_entry as u64)?.m {
+            return Err(Fail::Manifest);
+        }
+        let q = f32_weights(tier, query, q_entry, k, q_row * k, k)?;
+        block_mix(&vals, &q).ok_or(Fail::Shape)?
+    };
+    let msg = match (lp.msg_query == manifest::NONE || which > 3, ctrl) {
+        (true, None) => None,
+        (false, Some(c)) => {
+            let bank: Vec<MixSrc> = lp.bank[..lp.n_bank as usize].iter().map(|&b| MixSrc::Out(b)).collect();
+            if bank.len() != c.bank.len() || bank.is_empty() {
+                return Err(Fail::Shape);
+            }
+            let bv = bank.iter().zip(&c.bank).map(|(&s, st)| mix_state(tier, ctx, lp, pos_root, shape, tok, k, s, st)).collect::<Result<Vec<_>, _>>()?;
+            if open_entry(tier, &c.msg_query.0, lp.msg_query as u64)?.m != manifest::LOOP_CTRLS as u64 {
+                return Err(Fail::Manifest);
+            }
+            let mq = f32_weights(tier, &c.msg_query, lp.msg_query, k, which as u64 * k, k)?;
+            Some(block_mix(&bv, &mq).ok_or(Fail::Shape)?)
+        }
+        _ => return Err(Fail::Shape),
+    };
+    Ok((x, msg))
 }
 
 /// Verify the prefix point of a stage-2 opening.
@@ -962,6 +1158,9 @@ pub fn verify_resid_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     if resp.n_pos == 0 || n_layers == 0 {
         return Err(Fail::Shape);
     }
+    if ctx.n_moe_out > 0 {
+        return verify_loop_resid(tier, ctx, resp, seed, p);
+    }
     let d = draw::point(seed, RESID_POINT);
     let sel = resid_site(d[1], 2 * n_layers);
     let (layer, kind) = (sel / 2, if sel.is_multiple_of(2) { Resid::Attn } else { Resid::Out });
@@ -1038,6 +1237,124 @@ pub fn verify_resid_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
         return Err(Fail::Manifest);
     }
     residual_link(&dst, &add, &src, scale)
+}
+
+/// The causal output convolution of a block-residual layer on `n` channels: `(x_t + sum_j w_j
+/// x_{t-CONV_LEN+1+j}) / sqrt(CONV_LEN + 1)`, the positions before the sequence counting as zero.
+/// `taps` are the chunks from the oldest position, the position itself last.
+pub fn conv_out(taps: &[Vec<f32>], w: &[f32], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    let l = manifest::CONV_LEN;
+    if taps.is_empty() || taps.len() > l || w.len() != l * n || taps.iter().any(|t| t.len() != n) {
+        return None;
+    }
+    let pad = l - taps.len();
+    let inv = 1.0 / ((l + 1) as f64).sqrt();
+    let cur = taps.last()?;
+    let mut out = vec![0f64; n];
+    let mut mag = vec![0f64; n];
+    for c in 0..n {
+        let (mut v, mut m) = (cur[c] as f64, (cur[c] as f64).abs());
+        for (j, t) in taps.iter().enumerate() {
+            let p = w[c * l + pad + j] as f64 * t[c] as f64;
+            v += p;
+            m += p.abs();
+        }
+        out[c] = v * inv;
+        mag[c] = m * inv;
+    }
+    Some((out, mag))
+}
+
+/// Residual point of a block-residual model: site 0 the attention half (`ffn_inp`), 1 the MoE
+/// output, 2 the layer output (`l_out`) of the drawn slot.
+fn verify_loop_resid(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, p: &ResidPoint) -> Result<(), Fail> {
+    let (np, n_layers) = (tier.n_products, ctx.n_layers as u64);
+    if ctx.n_moe_out != ctx.n_layers {
+        return Err(Fail::Manifest);
+    }
+    let d = draw::point(seed, RESID_POINT);
+    let sel = resid_site(d[1], 3 * n_layers);
+    let (layer, site) = (sel / 3, sel % 3);
+    let t = resid_position(ctx, resp, layer, d[0])?;
+    let shape = shape(tier, ctx, p.tok);
+    let le = open_entry(tier, &p.layer, ctx.layer_base as u64 + layer)?;
+    let (ll, lp) = match le.chain {
+        Chain::Layer(ll) if le.role == manifest::ROLE_LAYER && ll.layer as u64 == layer => (ll, ll.looped.ok_or(Fail::Manifest)?),
+        _ => return Err(Fail::Manifest),
+    };
+    let moe = ll.moe.ok_or(Fail::Manifest)?;
+    let pe = open_entry(tier, &p.product, ll.proj as u64)?;
+    if pe.role != manifest::ROLE_PRODUCT || pe.glu_form != manifest::FORM_NONE || pe.n_exp != 1 {
+        return Err(Fail::Manifest);
+    }
+    let dim = pe.m;
+    let dst_leaf_ix = match site {
+        0 => resid_leaf(np, layer, Resid::Attn),
+        1 => moe_out_leaf(np, ctx, layer),
+        _ => resid_leaf(np, layer, Resid::Out),
+    };
+    let total = 4 * dim;
+    let c = d[2] % n_chunks(total);
+    let dst_chunk = chunk_leaf(&p.dst, total, c)?;
+    let pos_root = b3_fold(shape.n_leaves, dst_leaf_ix, &dst_chunk, &p.dst.leaf_path).ok_or(Fail::Trace)?;
+    if p.n_ubatch != crate::verify::expected_ubatch(t, resp.n_prompt) {
+        return Err(Fail::Mismatch);
+    }
+    if !b3_verify(&resp.trace_root, resp.n_pos as u64, t, &pos_root, &p.pos_path)
+        || !b3_verify(&pos_root, shape.n_leaves, shape.meta_index, &shape.meta_hash(t, p.n_ubatch), &p.meta_path)
+    {
+        return Err(Fail::Trace);
+    }
+    let dst = finite_f32s(&p.dst.chunk)?;
+    let (off, n) = (c as usize * B3_CHUNK / 4, dst.len());
+    if off + n > dim as usize {
+        return Err(Fail::Shape);
+    }
+    if site == 1 {
+        let ResidAdd::LoopMoe(m) = &p.add else { return Err(Fail::Shape) };
+        if p.src != ResidSrc::None {
+            return Err(Fail::Shape);
+        }
+        let (out, mags) = hc_moe_out(tier, ctx, &pos_root, &shape, seed, (layer, dim, c, p.n_ubatch), &moe, m, &vec![0f32; n])?;
+        let ok = dst.iter().zip(out.iter().zip(&mags)).all(|(&y, (&v, &m))| (y as f64 - v).abs() <= EPS_RESID * m + 4.0 * f32::MIN_POSITIVE as f64);
+        return if ok { Ok(()) } else { Err(Fail::Mismatch) };
+    }
+    if !(RESID_CHUNK_RMS_MIN..=RESID_RMS_MAX).contains(&rms(&dst)) {
+        return Err(Fail::Mismatch);
+    }
+    // the convolved leaf at t - 3 ..= t and the convolution weights of the chunk's channels
+    let ResidAdd::Conv { taps, weight } = &p.add else { return Err(Fail::Shape) };
+    let (src_leaf, conv_entry) = if site == 0 { (2 * ll.proj as u64 + 1, lp.attn_conv) } else { (moe_out_leaf(np, ctx, layer), lp.ffn_conv) };
+    let n_taps = (t.min(manifest::CONV_LEN as u64 - 1) + 1) as usize;
+    if taps.len() != n_taps || conv_entry == manifest::NONE {
+        return Err(Fail::Shape);
+    }
+    let mut vals = Vec::with_capacity(n_taps);
+    for (j, tap) in taps.iter().enumerate() {
+        let q = t + 1 + j as u64 - n_taps as u64;
+        let cl = chunk_leaf(&tap.y, total, c)?;
+        let root = b3_fold(shape.n_leaves, src_leaf, &cl, &tap.y.leaf_path).ok_or(Fail::Trace)?;
+        let bound = if q == t { root == pos_root && tap.pos_path.is_empty() } else { b3_verify(&resp.trace_root, resp.n_pos as u64, q, &root, &tap.pos_path) };
+        if !bound {
+            return Err(Fail::Trace);
+        }
+        vals.push(finite_f32s(&tap.y.chunk)?);
+    }
+    let we = open_entry(tier, &weight.0, conv_entry as u64)?;
+    if we.role != manifest::ROLE_NORM || we.wtype != 0 || we.k != manifest::CONV_LEN as u64 || we.m != dim {
+        return Err(Fail::Manifest);
+    }
+    let cl = manifest::CONV_LEN as u64;
+    let w = f32s(&open_bytes(tier, &we, &weight.1, 4 * cl * off as u64, 4 * cl * n as u64)?);
+    let (add, mag) = conv_out(&vals, &w, n).ok_or(Fail::Shape)?;
+    let src: Vec<f32> = match (site, &p.src) {
+        (0, ResidSrc::None) if lp.block_start == 1 => vec![0f32; n],
+        (0, ResidSrc::Chunk(sc)) if lp.block_start == 0 && lp.prev < ctx.n_layers => leaf_chunk(&pos_root, &shape, resid_leaf(np, lp.prev as u64, Resid::Out), sc, total, c)?,
+        (2, ResidSrc::Chunk(sc)) => leaf_chunk(&pos_root, &shape, resid_leaf(np, layer, Resid::Attn), sc, total, c)?,
+        _ => return Err(Fail::Shape),
+    };
+    let ok = (0..n).all(|j| (dst[j] as f64 - (src[j] as f64 + add[j])).abs() <= EPS_RESID * ((src[j] as f64).abs() + mag[j]) + 4.0 * f32::MIN_POSITIVE as f64);
+    if ok { Ok(()) } else { Err(Fail::Mismatch) }
 }
 
 /// Largest `|v - q d|` of a Q8_1 value, in units of its block scale: half a step, plus the f16
@@ -1222,6 +1539,9 @@ fn verify_hc_resid(
 pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op: &ResidOpening) -> Result<(), Fail> {
     let p = &op.resid;
     verify_resid_point(tier, ctx, resp, seed, p)?;
+    if ctx.n_moe_out > 0 {
+        return verify_loop_feed(tier, ctx, seed, op);
+    }
     let (np, n_layers) = (tier.n_products, ctx.n_layers as u64);
     let d = draw::point(seed, RESID_POINT);
     let sel = resid_site(d[1], 2 * n_layers);
@@ -1257,6 +1577,7 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
         ResidAdd::Normed { y, .. } => y_at(&y.bytes, row)?,
         ResidAdd::Moe(m) => y_at(&m.shexp.chunk, row - lo)?,
         ResidAdd::Hc(h) => y_at(&h.o.chunk, row - lo)?,
+        ResidAdd::Conv { .. } | ResidAdd::LoopMoe(_) => return Err(Fail::Unsupported),
     };
     let f = &op.feed;
     feed_row(tier, &shape, &pos_root, p.n_ubatch, (&pe, rank), (0, 0, 1), row, y, (&f.x, &f.x_path), &f.row, f.bias.as_ref())?;
@@ -1290,6 +1611,58 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
         }
         (ResidAdd::Moe(_), None) | (_, Some(_)) => Err(Fail::Shape),
         (_, None) => Ok(()),
+    }
+}
+
+/// The feed of a block-residual slot's residual point: site 0 one row of the output projection
+/// at the drawn position (the last tap of its convolution), site 1 one row of a routed expert,
+/// site 2 none (its added value is the MoE output, which site 1 checks).
+fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpening) -> Result<(), Fail> {
+    let (p, np) = (&op.resid, tier.n_products);
+    let d = draw::point(seed, RESID_POINT);
+    let sel = resid_site(d[1], 3 * ctx.n_layers as u64);
+    let (layer, site) = (sel / 3, sel % 3);
+    let shape = shape(tier, ctx, p.tok);
+    let ll = match open_entry(tier, &p.layer, ctx.layer_base as u64 + layer)?.chain {
+        Chain::Layer(ll) if ll.layer as u64 == layer => ll,
+        _ => return Err(Fail::Manifest),
+    };
+    let pe = open_entry(tier, &p.product, ll.proj as u64)?;
+    let (dim, per) = (pe.m, (B3_CHUNK / 4) as u64);
+    let c = d[2] % n_chunks(4 * dim);
+    let leaf = match site {
+        0 => resid_leaf(np, layer, Resid::Attn),
+        1 => moe_out_leaf(np, ctx, layer),
+        _ => resid_leaf(np, layer, Resid::Out),
+    };
+    let pos_root = b3_fold(shape.n_leaves, leaf, &chunk_leaf(&p.dst, 4 * dim, c)?, &p.dst.leaf_path).ok_or(Fail::Trace)?;
+    let lo = c * per;
+    let row = lo + (d[3] >> 32) % per.min(dim.checked_sub(lo).filter(|&n| n > 0).ok_or(Fail::Shape)?);
+    let y_at = |b: &[u8], i: u64| -> Result<f64, Fail> {
+        let i = 4 * i as usize;
+        Ok(f32::from_le_bytes(b.get(i..i + 4).ok_or(Fail::Shape)?.try_into().unwrap()) as f64)
+    };
+    match (site, &p.add, &op.expert) {
+        (0, ResidAdd::Conv { taps, .. }, None) => {
+            let y = y_at(&taps.last().ok_or(Fail::Shape)?.y.chunk, row - lo)?;
+            let f = &op.feed;
+            feed_row(tier, &shape, &pos_root, p.n_ubatch, (&pe, ll.proj as u64), (0, 0, 1), row, y, (&f.x, &f.x_path), &f.row, f.bias.as_ref())
+        }
+        (1, ResidAdd::LoopMoe(hm), Some(er)) if op.feed == Default::default() => {
+            let moe = ll.moe.ok_or(Fail::Shape)?;
+            let de = open_entry(tier, &er.entry, moe.down_exps as u64)?;
+            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
+                return Err(Fail::Manifest);
+            }
+            let n_used = ctx.n_used as u64;
+            let slot = (d[3] >> 48) % n_used.max(1);
+            let s = 4 * slot as usize;
+            let id = u32::from_le_bytes(hm.ids.chunk.get(s..s + 4).ok_or(Fail::Shape)?.try_into().unwrap()) as u64;
+            let y = y_at(&hm.slots.get(slot as usize).ok_or(Fail::Shape)?.chunk, row - lo)?;
+            feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, moe.down_exps as u64), (id, slot, n_used), row, y, (&er.x, &er.x_path), &er.row, None)
+        }
+        (2, ResidAdd::Conv { .. }, None) if op.feed == Default::default() => Ok(()),
+        _ => Err(Fail::Shape),
     }
 }
 
@@ -1783,6 +2156,7 @@ pub fn verify_attn_phase(
         keep.q_entry = op.q_entry.clone();
         keep.pos_path = op.pos_path.clone();
         keep.q = op.q.clone();
+        keep.rel = op.rel.clone();
     }
     if path.is_empty() {
         keep.o_entry = op.o_entry.clone();
@@ -1811,6 +2185,7 @@ pub fn verify_attn_phase(
     };
     match (&parent, &children) {
         (Some(p), Some(ch)) => check_node(p, ch).then_some(()).ok_or(Fail::Mismatch)?,
+        _ if s.ll.rel.is_some() => rel_phase(tier, ctx, resp, op, &s, path, parent.as_ref(), children.as_deref())?,
         _ if s.a.mla_rank != 0 => mla_phase(tier, ctx, resp, op, &s, path, parent.as_ref(), children.as_deref())?,
         _ => gqa_phase(tier, ctx, resp, op, &s, path, parent.as_ref(), children.as_deref())?,
     }
@@ -2001,6 +2376,232 @@ fn gqa_phase(
     (q8_0_matches(krows[i], &k_c) && q8_0_matches(vrows[i], &v_c)).then_some(()).ok_or(Fail::Mismatch)
 }
 
+/// `x * min(1, c / |x|)`: the row scaled down to an L2 norm of at most `c`.
+pub fn l2_clip(x: &mut [f64], c: f64) {
+    let n = libm::sqrt(x.iter().map(|v| v * v).sum::<f64>());
+    if n > c {
+        let k = c / n;
+        x.iter_mut().for_each(|v| *v *= k);
+    }
+}
+
+/// The output of a convolved key or value head at a position: `(x_t + sum_j w_j x_{t-3+j} + sum_lag
+/// dyn_lag x_{t-lag}) / sqrt(n)`, `taps` from the oldest position (the ones before the sequence
+/// left out), `dynamic` the per-lag taps of the head or `None`.
+pub fn conv_head(taps: &[Vec<f32>], w: &[f32], dynamic: Option<&[f32]>) -> Option<Vec<f64>> {
+    let l = manifest::CONV_LEN;
+    let cur = taps.last()?;
+    let hd = cur.len();
+    if taps.len() > l || w.len() != l * hd || taps.iter().any(|t| t.len() != hd) || dynamic.is_some_and(|d| d.len() != l) {
+        return None;
+    }
+    let pad = l - taps.len();
+    let norm = 1.0 / (((if dynamic.is_some() { 2 } else { 1 }) * l + 1) as f64).sqrt();
+    Some(
+        (0..hd)
+            .map(|c| {
+                let mut v = cur[c] as f64;
+                for (j, t) in taps.iter().enumerate() {
+                    v += w[c * l + pad + j] as f64 * t[c] as f64;
+                }
+                if let Some(d) = dynamic {
+                    for (lag, &tap) in d.iter().enumerate() {
+                        if let Some(t) = taps.len().checked_sub(1 + lag) {
+                            v += tap as f64 * taps[t][c] as f64;
+                        }
+                    }
+                }
+                v * norm
+            })
+            .collect(),
+    )
+}
+
+/// Query, relative projection and sink of the drawn head at the drawn position of a
+/// relative-attention layer.
+fn rel_query(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &AttnOpening, s: &AttnSite, rel: &manifest::RelLinks, ro: &crate::opening::RelOpening) -> Result<(Vec<f64>, Vec<f64>, f64), Fail> {
+    let a = &s.a;
+    let shape = gqa_shape(a);
+    let (hd, nh, nr) = (shape.head_dim, a.n_head as usize, rel.n_rel as usize);
+    let g = shape.group().ok_or(Fail::Manifest)?;
+    let (_, qh) = gqa_heads(s, g);
+    let pshape = shape_any(tier, ctx);
+    let qe = open_entry(tier, &op.q_entry, a.q as u64)?;
+    if qe.m as usize != nh * hd {
+        return Err(Fail::Manifest);
+    }
+    let q_leaf = 2 * a.q as u64 + 1;
+    let root_t = anchor_root(&op.pos_root, resp.n_pos as u64, s.t, &pshape, q_leaf, &op.q, 4 * qe.m, &op.pos_path)?;
+    let tau = if a.swa_window == 0 { rel.tau(s.t) } else { 1.0 };
+    let raw = head_from_chunks(&root_t, &pshape, q_leaf, &op.q, 4 * qe.m, qh * hd, hd)?;
+    let qc = f32_weights(tier, &ro.q_clip, rel.q_clip, hd as u64, (qh * hd) as u64, hd as u64)?;
+    let mut q: Vec<f64> = raw.iter().zip(&qc).map(|(&x, &w)| x as f64 * w as f64).collect();
+    l2_clip(&mut q, f32::from_bits(rel.qk_clip) as f64);
+    q.iter_mut().for_each(|v| *v *= tau);
+    let r_total = 4 * (nr * nh) as u64;
+    let r_raw = head_from_chunks(&root_t, &pshape, 2 * rel.rel as u64 + 1, &ro.rel_y, r_total, qh * nr, nr)?;
+    let rc = f32_weights(tier, &ro.rel_clip, rel.rel_clip, nr as u64, (qh * nr) as u64, nr as u64)?;
+    let mut r: Vec<f64> = r_raw.iter().zip(&rc).map(|(&x, &w)| x as f64 * w as f64).collect();
+    l2_clip(&mut r, f32::from_bits(rel.rel_clip_t) as f64);
+    r.iter_mut().for_each(|v| *v *= tau);
+    let sink = head_from_chunks(&root_t, &pshape, 2 * rel.sink as u64 + 1, &ro.sink_y, 4 * nh as u64, qh, 1)?[0] as f64;
+    if !q.iter().chain(&r).all(|v| v.is_finite()) || !sink.is_finite() {
+        return Err(Fail::Mismatch);
+    }
+    Ok((q, r, sink))
+}
+
+/// Phase of a relative-attention point (see [`manifest::RelLinks`]).
+#[allow(clippy::too_many_arguments)]
+fn rel_phase(
+    tier: &TierCtx,
+    ctx: &ChainCtx,
+    resp: &ResponseCtx,
+    op: &AttnOpening,
+    s: &AttnSite,
+    path: &[u64],
+    parent: Option<&Partial>,
+    children: Option<&[Partial]>,
+) -> Result<(), Fail> {
+    use crate::attn::{ARITHS, partial_biased};
+    let (a, n_pos) = (&s.a, resp.n_pos as u64);
+    let rel = s.ll.rel.ok_or(Fail::Shape)?;
+    let ro = op.rel.as_deref().ok_or(Fail::Shape)?;
+    if a.n_rot != 0 || a.v_norm != 1 || a.gated != 0 || a.absorb != manifest::NONE || a.out != manifest::NONE || !op.absorb.is_empty() || !op.norms.is_empty() {
+        return Err(Fail::Shape);
+    }
+    let shape = gqa_shape(a);
+    let g = shape.group().ok_or(Fail::Manifest)?;
+    let (hd, nh) = (shape.head_dim, a.n_head as usize);
+    let (kv, qh) = gqa_heads(s, g);
+    let pshape = shape_any(tier, ctx);
+    // the root: partials and the zero sink against the gated input of the output product
+    let root_ok = |parts: &[Partial]| -> Result<bool, Fail> {
+        let oe = open_entry(tier, &op.o_entry, s.ll.proj as u64)?;
+        if oe.k as usize != nh * hd {
+            return Err(Fail::Manifest);
+        }
+        let (layout, root_t) = out_root(tier, ctx, resp, op, s, s.ll.proj, oe.wtype)?;
+        if op.out.bytes.len() as u64 != crate::verify::x_len(oe.k, layout) {
+            return Err(Fail::Shape);
+        }
+        let gate = head_from_chunks(&root_t, &pshape, 2 * rel.gate as u64 + 1, &ro.gate_y, 4 * (nh * hd) as u64, qh * hd, hd)?;
+        let mass = committed_lse(ctx, op, s, n_pos, kv as u64, g, qh - kv * g)?;
+        let mut all = parts.to_vec();
+        all.push(crate::dsv41::sink_partial(hd, 0.0));
+        Ok(check_root_lse(&op.out.bytes, layout, nh * hd, qh, &all, Some(&gate), mass))
+    };
+    if let Some(ch) = children {
+        if !path.is_empty() || parent.is_some() {
+            return Err(Fail::Shape);
+        }
+        return root_ok(ch)?.then_some(()).ok_or(Fail::Mismatch);
+    }
+    // a leaf (the root too on a one-node tree): the keys and values of the node, biased by
+    // distance, against the committed partial
+    let (p0, p1) = s.node(path).ok_or(Fail::Shape)?;
+    let (q, r, sink) = rel_query(tier, ctx, resp, op, s, &rel, ro)?;
+    let (nr, extent) = (rel.n_rel as u64, rel.extent as u64);
+    // distances t - p for p in [p0, p1): the table columns [t + 1 - p1, t - p0] below `extent`
+    let (dlo, dhi) = (s.t + 1 - p1, s.t - p0);
+    let cols = if dlo < extent {
+        let hi = dhi.min(extent - 1);
+        let be = open_entry(tier, &ro.bias.0, rel.rel_bias as u64)?;
+        if be.role != manifest::ROLE_NORM || be.wtype != 0 || be.k != nr || be.m != extent {
+            return Err(Fail::Manifest);
+        }
+        f32s(&open_bytes(tier, &be, &ro.bias.1, 4 * nr * dlo, 4 * nr * (hi + 1 - dlo))?)
+    } else {
+        if ro.bias != Default::default() {
+            return Err(Fail::Shape);
+        }
+        Vec::new()
+    };
+    let bias: Vec<f64> = (p0..p1)
+        .map(|p| {
+            let d = s.t - p;
+            let table = if d < extent {
+                let o = ((d - dlo) * nr) as usize;
+                cols[o..o + nr as usize].iter().zip(&r).map(|(&w, &x)| w as f64 * x).sum::<f64>()
+            } else {
+                0.0
+            };
+            // the bias joins the f16 attention mask
+            crate::f16::round((table - sink) as f32) as f64
+        })
+        .collect();
+    let sl = seq_layout(ctx);
+    let krows = cache_rows(ctx, &op.seq_root, sl.kcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.kcache)?;
+    let vrows = cache_rows(ctx, &op.seq_root, sl.vcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.vcache)?;
+    let keys = krows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
+    let values = vrows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
+    let ok = match parent {
+        Some(parent) => ARITHS.iter().any(|&ar| partial_biased(ar, &q, shape.kq_scale, &keys, &values, &bias).is_some_and(|p| crate::attn_blocks::same_partial(&p, parent))),
+        None => {
+            let mut any = false;
+            for &ar in ARITHS.iter() {
+                if let Some(p) = partial_biased(ar, &q, shape.kq_scale, &keys, &values, &bias) {
+                    if root_ok(&[p])? {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            any
+        }
+    };
+    if !ok {
+        return Err(Fail::Mismatch);
+    }
+    // the anchor: one cached key and value against the convolved projections around it
+    let i = (s.d[3] % (p1 - p0)) as usize;
+    let ps = p0 + i as u64;
+    let n_taps = ps.min(manifest::CONV_LEN as u64 - 1) as usize;
+    if ro.tap_paths.len() != n_taps || ro.k_taps.len() != n_taps || ro.v_taps.len() != n_taps {
+        return Err(Fail::Shape);
+    }
+    let kv_total = 4 * (shape.n_head_kv * hd) as u64;
+    let head_at = |q: u64, path: &[Hash], leaf: u64, chunks: &[LeafChunk]| -> Result<Vec<f32>, Fail> {
+        let root = anchor_root(&op.pos_root, n_pos, q, &pshape, leaf, chunks, kv_total, path)?;
+        head_from_chunks(&root, &pshape, leaf, chunks, kv_total, kv * hd, hd)
+    };
+    let (k_leaf, v_leaf) = (2 * a.k as u64 + 1, 2 * a.v as u64 + 1);
+    let mut k_taps = Vec::with_capacity(n_taps + 1);
+    let mut v_taps = Vec::with_capacity(n_taps + 1);
+    for j in 0..n_taps {
+        let q = ps - n_taps as u64 + j as u64;
+        k_taps.push(head_at(q, &ro.tap_paths[j], k_leaf, &ro.k_taps[j])?);
+        v_taps.push(head_at(q, &ro.tap_paths[j], v_leaf, &ro.v_taps[j])?);
+    }
+    k_taps.push(head_at(ps, &op.anchor_pos_path, k_leaf, &op.anchor_k)?);
+    v_taps.push(head_at(ps, &op.anchor_pos_path, v_leaf, &op.anchor_v)?);
+    let conv_w = |w: &(EntryOpening, ChunkRange), entry: u32| -> Result<Vec<f32>, Fail> {
+        let e = open_entry(tier, &w.0, entry as u64)?;
+        let cl = manifest::CONV_LEN as u64;
+        if e.role != manifest::ROLE_NORM || e.wtype != 0 || e.k != cl || e.m != kv_total / 4 {
+            return Err(Fail::Manifest);
+        }
+        Ok(f32s(&open_bytes(tier, &e, &w.1, 4 * cl * (kv * hd) as u64, 4 * cl * hd as u64)?))
+    };
+    let dyn_at = |rank: u32, chunks: &[LeafChunk]| -> Result<Option<Vec<f32>>, Fail> {
+        if rank == manifest::NONE {
+            return if chunks.is_empty() { Ok(None) } else { Err(Fail::Shape) };
+        }
+        let cl = manifest::CONV_LEN;
+        let total = 4 * (cl * shape.n_head_kv) as u64;
+        let root = anchor_root(&op.pos_root, n_pos, ps, &pshape, 2 * rank as u64 + 1, chunks, total, &op.anchor_pos_path)?;
+        Ok(Some(head_from_chunks(&root, &pshape, 2 * rank as u64 + 1, chunks, total, kv * cl, cl)?))
+    };
+    let (kd, vd) = (dyn_at(rel.k_dyn, &ro.k_dyn)?, dyn_at(rel.v_dyn, &ro.v_dyn)?);
+    let mut k_c = conv_head(&k_taps, &conv_w(&ro.k_conv, rel.k_conv)?, kd.as_deref()).ok_or(Fail::Shape)?;
+    l2_clip(&mut k_c, f32::from_bits(rel.qk_clip) as f64);
+    let v_raw = conv_head(&v_taps, &conv_w(&ro.v_conv, rel.v_conv)?, vd.as_deref()).ok_or(Fail::Shape)?;
+    let ms = v_raw.iter().map(|x| x * x).sum::<f64>() / hd as f64;
+    let inv = 1.0 / libm::sqrt(ms + ctx.eps);
+    let v_c: Vec<f64> = v_raw.iter().map(|x| x * inv).collect();
+    (q8_0_matches(krows[i], &k_c) && q8_0_matches(vrows[i], &v_c)).then_some(()).ok_or(Fail::Mismatch)
+}
+
 /// The output check (whole opening or root phase) or the leaf check of a latent-cache layer: one
 /// drawn query head against the shared latent cache.
 #[allow(clippy::too_many_arguments)]
@@ -2167,3 +2768,96 @@ pub(crate) fn shape_any(tier: &TierCtx, ctx: &ChainCtx) -> PosShape {
     shape(tier, ctx, 0)
 }
 
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    #[test]
+    fn a_single_state_mix_is_the_normed_state() {
+        let s = vec![3.0, -4.0, 0.0, 5.0];
+        let m = block_mix(&[s.clone()], &[0.5, 1.0, -2.0, 0.25]).unwrap();
+        let n = rms_unit(&s);
+        assert!(m.iter().zip(&n).all(|(a, b)| (a - b).abs() < 1e-12));
+    }
+
+    #[test]
+    fn the_mix_weights_follow_the_softmax_of_the_scaled_scores() {
+        let a = vec![1.0, 0.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0, 0.0];
+        let q = [2.0f32, 0.0, 0.0, 0.0];
+        let m = block_mix(&[a.clone(), b.clone()], &q).unwrap();
+        // normed states are c e_0 and c e_1 with c = 1 / sqrt(1/4 + eps); scores c * 2 / 2 and 0
+        let c = rms_unit(&a)[0];
+        let (wa, wb) = (libm::exp(c), 1.0);
+        let z = wa + wb;
+        assert!((m[0] - c * wa / z).abs() < 1e-12 && (m[1] - c * wb / z).abs() < 1e-12);
+        assert!(block_mix(&[a, vec![1.0; 3]], &q).is_none());
+    }
+
+    #[test]
+    fn the_output_convolution_reads_the_three_positions_before() {
+        // two channels, taps [w0, w1, w2, w3] each
+        let w = [1.0f32, 2.0, 3.0, 4.0, 0.5, 0.0, 0.0, -1.0];
+        let taps = vec![vec![1.0f32, 2.0], vec![0.0, 0.0], vec![-1.0, 4.0], vec![2.0, 8.0]];
+        let (out, _) = conv_out(&taps, &w, 2).unwrap();
+        let k = 1.0 / 5f64.sqrt();
+        assert!((out[0] - (2.0 + 1.0 + 0.0 - 3.0 + 8.0) * k).abs() < 1e-12);
+        assert!((out[1] - (8.0 + 1.0 - 8.0) * k).abs() < 1e-12);
+        // at position 1 only two taps exist: the oldest weights fall before the sequence
+        let (early, _) = conv_out(&taps[2..], &w, 2).unwrap();
+        assert!((early[0] - (2.0 - 3.0 + 8.0) * k).abs() < 1e-12);
+        assert!(conv_out(&taps, &w[..6], 2).is_none());
+    }
+
+    #[test]
+    fn the_l2_clip_only_shrinks_long_rows() {
+        let mut x = vec![3.0, 4.0];
+        l2_clip(&mut x, 10.0);
+        assert_eq!(x, vec![3.0, 4.0]);
+        l2_clip(&mut x, 1.0);
+        assert!((x[0] - 0.6).abs() < 1e-12 && (x[1] - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_head_convolution_adds_static_and_dynamic_taps() {
+        // one channel, taps w = [1, 2, 3, 4], positions t-3..t = [1, 10, 100, 1000]
+        let taps = vec![vec![1.0f32], vec![10.0], vec![100.0], vec![1000.0]];
+        let w = [1.0f32, 2.0, 3.0, 4.0];
+        let st = conv_head(&taps, &w, None).unwrap()[0];
+        assert!((st - (1000.0 + 1.0 + 20.0 + 300.0 + 4000.0) / 5f64.sqrt()).abs() < 1e-9);
+        // dynamic taps: lag 0 reads t, lag 3 reads t-3
+        let dy = conv_head(&taps, &w, Some(&[0.5, 0.0, 0.0, 2.0])).unwrap()[0];
+        assert!((dy - (1000.0 + 1.0 + 20.0 + 300.0 + 4000.0 + 500.0 + 2.0) / 3.0).abs() < 1e-9);
+        // at position 1: two taps, the older weights and lags fall before the sequence
+        let early = conv_head(&taps[2..], &w, Some(&[0.5, 1.0, 0.0, 2.0])).unwrap()[0];
+        assert!((early - (1000.0 + 300.0 + 4000.0 + 500.0 + 100.0) / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_uniform_bias_leaves_the_attention_output_unchanged() {
+        use crate::attn::{Arith, partial, partial_biased};
+        let q = vec![0.3, -0.2, 0.5, 0.1];
+        let keys = vec![vec![1.0f32, 0.0, 0.5, 0.2], vec![-0.4, 0.3, 0.1, 0.9], vec![0.2, 0.2, -0.7, 0.0]];
+        let values = vec![vec![1.0f32, 2.0], vec![-1.0, 0.5], vec![0.0, 3.0]];
+        let plain = partial(Arith::Exact, &q, 0.5, &keys, &values).unwrap();
+        let zero = partial_biased(Arith::Exact, &q, 0.5, &keys, &values, &[0.0; 3]).unwrap();
+        assert_eq!(plain, zero);
+        let shifted = partial_biased(Arith::Exact, &q, 0.5, &keys, &values, &[-2.0; 3]).unwrap();
+        assert!(plain.o.iter().zip(&shifted.o).all(|(a, b)| (a - b).abs() < 1e-12));
+        assert!((shifted.m - (plain.m - 2.0)).abs() < 1e-12);
+        let skewed = partial_biased(Arith::Exact, &q, 0.5, &keys, &values, &[0.0, 10.0, 0.0]).unwrap();
+        assert!((skewed.o[0] - values[1][0] as f64).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_controller_forgets_and_gains() {
+        let x = vec![1.0, 2.0];
+        let msg = vec![10.0, -10.0];
+        let out = controlled(&x, &msg, &[0.0, 1.0], &[0.0, 1.0]).unwrap();
+        let t = libm::tanh(1.0);
+        assert!((out[0] - 1.0).abs() < 1e-12);
+        assert!((out[1] - (2.0 - t * 2.0 - t * 10.0)).abs() < 1e-12);
+        assert!(controlled(&x, &msg, &[0.0], &[0.0, 0.0]).is_none());
+    }
+}

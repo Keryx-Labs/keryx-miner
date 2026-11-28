@@ -5,6 +5,7 @@ use crate::f16;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
 pub const Q5_0: u32 = 6;
+pub const Q5_1: u32 = 7;
 pub const Q8_0: u32 = 8;
 pub const Q2_K: u32 = 10;
 pub const Q3_K: u32 = 11;
@@ -26,6 +27,7 @@ pub fn block_size(wtype: u32) -> Option<(usize, usize)> {
     match wtype {
         Q4_0 => Some((18, 32)),
         Q5_0 => Some((22, 32)),
+        Q5_1 => Some((24, 32)),
         F16 => Some((2, 1)),
         Q8_0 => Some((34, 32)),
         Q2_K => Some((84, 256)),
@@ -270,6 +272,16 @@ pub fn dequant_row(wtype: u32, row: &[u8], k: usize) -> Option<Vec<f32>> {
                     out[j + 16] = ((blk[2 + j] >> 4) as i32 - 8) as f32 * d;
                 }
             }
+            Q5_1 => {
+                let (d, m) = (f16::read(blk, 0), f16::read(blk, 2));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    out[j] = ((blk[8 + j] & 0xf) as u32 | xh0) as f32 * d + m;
+                    out[j + 16] = ((blk[8 + j] >> 4) as u32 | xh1) as f32 * d + m;
+                }
+            }
             Q5_0 => {
                 let d = f16::read(blk, 0);
                 let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
@@ -413,6 +425,11 @@ pub fn offset_block_scales(wtype: u32, row: &[u8], k: usize) -> Option<(Vec<f32>
     Some(((0..k / 32).map(|b| f16::read(row, b * bb)).collect(), off))
 }
 
+/// Block minimums of a Q5_1 row.
+pub fn min_block_offsets(wtype: u32, row: &[u8], k: usize) -> Option<Vec<f32>> {
+    (wtype == Q5_1).then(|| (0..k / 32).map(|b| f16::read(row, b * 24 + 2)).collect())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -489,6 +506,20 @@ mod tests {
             assert_eq!(g.to_bits(), f32::from_le_bytes(w.try_into().unwrap()).to_bits(), "value {i}");
         }
         assert_eq!(row_bytes(IQ3_S, 2048), Some(8 * 110));
+    }
+
+    /// Four rows of an Inkling-2-Mini expert down projection and gguf-py's dequantization of them.
+    #[test]
+    fn q5_1_rows_match_gguf_py() {
+        let b: &[u8] = include_bytes!("../testdata/q5_1-dequant.bin");
+        let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        let (row, want) = b[4..].split_at(n * 24);
+        let got = dequant_row(Q5_1, row, n * 32).unwrap();
+        assert_eq!(got.len(), n * 32);
+        for (i, (g, w)) in got.iter().zip(want.chunks_exact(4)).enumerate() {
+            assert_eq!(g.to_bits(), f32::from_le_bytes(w.try_into().unwrap()).to_bits(), "value {i}");
+        }
+        assert_eq!(row_bytes(Q5_1, 1152), Some(36 * 24));
     }
 
 }

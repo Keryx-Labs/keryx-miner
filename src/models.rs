@@ -33,6 +33,8 @@ pub enum ModelFormat {
     GgufGlm5Next,
     /// GGUF quantized — DeepSeek V4.1 architecture, Engram tables in a separate file. llama-served.
     GgufDeepseek41,
+    /// GGUF quantized — Inkling 2 looped block-residual architecture. llama-served.
+    GgufInkling2Loop,
 }
 
 #[derive(Clone)]
@@ -263,6 +265,44 @@ pub const GEMMA_4_31B: ModelSpec = ModelSpec {
     ctx_cap: 32_768,
 };
 
+/// H18 tier-2 model — Gemma-4-26B-A4B abliterated IQ4_XS (Huihui, mradermacher i1 GGUF).
+/// `model_id` MUST equal the node's `GEMMA_4_26B_A4B_MODEL_ID`.
+pub const GEMMA_4_26B_A4B: ModelSpec = ModelSpec {
+    name: "gemma-4-26b-a4b",
+    model_id: [
+        0x01, 0xe3, 0x2f, 0xef, 0x39, 0x7f, 0x94, 0xef,
+        0x3e, 0x04, 0x72, 0x72, 0x0f, 0xad, 0x5a, 0x56,
+        0xdc, 0x39, 0x59, 0x52, 0x9d, 0x10, 0x4a, 0x35,
+        0x4a, 0xae, 0xb3, 0x9b, 0x84, 0xe0, 0xb5, 0xf0,
+    ],
+    format: ModelFormat::GgufGemma4,
+    tokenizer_cid: "",
+    weight_cids: &["QmNU23SBh466V5pBQNxq2nmmu3iKBohVxkoXeMo3XHt46j"],
+    dir_name: "Gemma-4-26B-A4B",
+    min_vram_mb: 16_000,
+    ctx_floor: 32_768,
+    ctx_cap: 32_768,
+};
+
+/// H18 tier-3 model — Inkling-2-Mini Uncensored Q5_K (AtomicChat GGUF), loop controllers as Q8_0.
+/// `model_id` MUST equal the node's `INKLING_2_MINI_MODEL_ID`.
+pub const INKLING_2_MINI: ModelSpec = ModelSpec {
+    name: "inkling-2-mini",
+    model_id: [
+        0x2a, 0x75, 0xde, 0x62, 0xc3, 0x85, 0xb4, 0xe1,
+        0x34, 0x08, 0x07, 0x7f, 0x38, 0x7d, 0x1c, 0x09,
+        0x61, 0x88, 0xf6, 0x48, 0x29, 0xe3, 0xce, 0xc4,
+        0x31, 0xa9, 0x28, 0xbe, 0x54, 0x45, 0xad, 0x8a,
+    ],
+    format: ModelFormat::GgufInkling2Loop,
+    tokenizer_cid: "",
+    weight_cids: &["QmRCQ5PebPtWqhvRo5kCeNuCdz5Cr4KvLNVLKQgbU66u6Z"],
+    dir_name: "Inkling-2-Mini",
+    min_vram_mb: 24_000,
+    ctx_floor: 32_768,
+    ctx_cap: 32_768,
+};
+
 /// H18 tier-4 model — Qwen3.8-27B TURBO Q6_K (DavidAU GGUF, no MTP layer).
 /// `model_id` MUST equal the node's `QWEN3_8_27B_TURBO_MODEL_ID`.
 pub const QWEN3_8_27B_TURBO: ModelSpec = ModelSpec {
@@ -350,7 +390,7 @@ pub fn companion(spec: &ModelSpec) -> Option<Companion> {
 }
 
 /// H18 models by tier. Mirror of the node's `POM_TIERS_H18`.
-pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &QWEN3_5_9B_Q8, &MINICPM_V_4_7, &GEMMA_4_31B, &QWEN3_8_27B_TURBO, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
+pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &QWEN3_5_9B_Q8, &GEMMA_4_26B_A4B, &INKLING_2_MINI, &QWEN3_8_27B_TURBO, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
 
 /// Number of tiers of the H18 lineup. MUST equal the node's `H18_TIER_COUNT`.
 pub const H18_TIER_COUNT: usize = 7;
@@ -527,8 +567,8 @@ pub const REGISTRY: &[&ModelSpec] = &[
     &KIMI_LINEAR_48B,
     &KEV_4B,
     &QWEN3_5_9B_Q8,
-    &MINICPM_V_4_7,
-    &GEMMA_4_31B,
+    &GEMMA_4_26B_A4B,
+    &INKLING_2_MINI,
     &QWEN3_8_27B_TURBO,
     &GLM_5_3_FLASH,
     &DEEPSEEK_V4_1_FLASH,
@@ -568,8 +608,8 @@ mod tests {
         }
         assert_eq!(pom_model_for_tier(daa, Tier::VeryLight).unwrap().model_id, KEV_4B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::Light).unwrap().model_id, QWEN3_5_9B_Q8.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, MINICPM_V_4_7.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, GEMMA_4_31B.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, GEMMA_4_26B_A4B.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, INKLING_2_MINI.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryHigh).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, GLM_5_3_FLASH.model_id);
         assert!(pom_model_for_tier(daa - 1, Tier::Ultra).is_none());

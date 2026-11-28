@@ -86,7 +86,7 @@ pub fn build_link(unigram: bool) -> LinkKit {
     let mut p0 = crate::testkit::serialize(&product);
     p0.extend_from_slice(&manifest::chain_bytes(&product.chain));
     product.chain = Chain::Layer(LayerLinks {
-        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: Some(e),
+        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: Some(e), looped: None, rel: None,
     });
     product.name = "blk.0".into();
     product.role = manifest::ROLE_LAYER;
@@ -98,7 +98,7 @@ pub fn build_link(unigram: bool) -> LinkKit {
         r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64,
         m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 2, n_products: 1,
     };
-    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let tokens: Vec<u32> = (0..N as u32).map(|i| (i * 7 + 2) % 16).collect();
     let n_leaves = crate::chain::n_pos_leaves(1, 1, 0) as usize;
     let pos: Vec<(Vec<Vec<u8>>, Vec<Hash>)> = (0..N)
@@ -244,7 +244,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     e.gate = 3;
     e.out_leaf = crate::chain::engram_leaf(1, 2, 0, 0, 0) as u32;
     let layer = |l: u32, eg: Option<EngramLinks>| {
-        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: eg })
+        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: eg, looped: None, rel: None })
     };
     let entries = vec![
         entry("blk.1.engram_kv.weight", manifest::ROLE_PRODUCT, crate::quant::Q8_0, 512, (R_NHC + 1) * R_D, 0, Chain::None),
@@ -254,7 +254,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     ];
     let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
     let tier = TierCtx { r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64, m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 4, n_products: 1 };
-    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 1, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 1, n_moe_out: 0, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let n_leaves = crate::chain::n_pos_leaves(1, 2, 0) as usize + 1;
     let f = |v: &[f32]| v.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>();
     let rn = |v: &[f32]| {

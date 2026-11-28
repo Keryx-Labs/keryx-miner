@@ -36,6 +36,9 @@ pub const VERSION_ENGRAM: u8 = 14;
 pub const VERSION_CHAIN_PART: u8 = 15;
 /// Half of a selection opening: the drawn pools of one side only, after the response id a part byte.
 pub const VERSION_SEL_PART: u8 = 16;
+/// [`VERSION_CHAIN`] and [`VERSION_ROOTS`] whose prefix point carries the embedding pre-norm.
+pub const VERSION_CHAIN_PRE: u8 = 17;
+pub const VERSION_ROOTS_PRE: u8 = 18;
 /// Selection part carrying the pools drawn among the selected ones.
 pub const SEL_PART_SELECTED: u8 = 1;
 /// Selection part carrying the pools drawn among the others.
@@ -109,6 +112,9 @@ pub struct PrefixPoint {
     pub x_path: Vec<Hash>,
     pub embd: (EntryOpening, ChunkRange),
     pub norm: (EntryOpening, ChunkRange),
+    /// The whole norm applied to the embedding before the layer-0 input norm, on a tier that
+    /// declares one; empty elsewhere.
+    pub pre_norm: (EntryOpening, ChunkRange),
 }
 
 /// Last chunk of an expert product's `Y` leaf, which ends with the slot expert ids.
@@ -148,6 +154,26 @@ pub enum LinkOpening {
     /// The layer of an n-gram lookup, the tokens before the position (their meta leaves), the
     /// token map entries of the n-gram (the position's own first), and the table row read.
     Engram { layer: EntryOpening, prev: Vec<PrevToken>, map: Vec<ChunkRange>, row: ChunkRange },
+    /// The slot of a block-residual layer, the states its mix reads (the blocks, then its input),
+    /// the query row, the norm fragment, and the pass controller when the slot has one.
+    Mix { layer: EntryOpening, states: Vec<MixState>, query: (EntryOpening, ChunkRange), norm: (EntryOpening, ChunkRange), ctrl: Option<Box<CtrlOpening>> },
+}
+
+/// A state of a block-residual mix: a committed residual leaf, or the normed token embedding.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixState {
+    Leaf(LeafBytes),
+    Embd { embd: (EntryOpening, ChunkRange), norm: (EntryOpening, ChunkRange) },
+}
+
+/// A pass controller: the previous pass's states and its message query row, and the whole
+/// outputs of the gain and forget products.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtrlOpening {
+    pub bank: Vec<MixState>,
+    pub msg_query: (EntryOpening, ChunkRange),
+    pub gain: LeafBytes,
+    pub forget: LeafBytes,
 }
 
 /// A committed token of an earlier position: its meta leaf's path and the position's path.
@@ -196,11 +222,26 @@ pub struct HcMoe {
 pub enum ResidSrc {
     Chunk(LeafChunk),
     Token(EntryOpening, ChunkRange),
+    /// No source: the output starts a residual stream.
+    None,
+}
+
+/// A chunk of a committed leaf at another position, and that position's path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConvTap {
+    pub y: LeafChunk,
+    pub pos_path: Vec<Hash>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResidAdd {
     Chunk(LeafChunk),
+    /// The convolution taps of a block-residual output: the same chunk of the convolved leaf at
+    /// the positions before (at most `CONV_LEN - 1`, oldest first, each with its position's path)
+    /// and at the position itself, and the convolution weights of the chunk's channels.
+    Conv { taps: Vec<ConvTap>, weight: (EntryOpening, ChunkRange) },
+    /// The routed experts of a block-residual layer, whose output is committed on its own leaf.
+    LoopMoe(Box<HcMoe>),
     Normed { y: LeafBytes, norm: (EntryOpening, ChunkRange) },
     Moe(Box<MoeAdd>),
     Hc(Box<HcAdd>),
@@ -317,6 +358,31 @@ pub struct AttnOpening {
     pub lse: crate::seq::SeqSpan,
     /// The selection the drawn position attends, on a sparse attention layer (every phase).
     pub sel: Option<SelOpening>,
+    /// The relative-position fields of a relative-attention layer (output and leaf phases).
+    pub rel: Option<Box<RelOpening>>,
+}
+
+/// Fields of a relative-attention point. At the drawn position: chunks of the relative
+/// projection, sink and gate outputs covering the drawn head, its query and relative clip rows,
+/// and the bias table columns of the distances the opened node spans. At the anchor position (leaf
+/// phase): chunks of the key and value projection outputs at the `CONV_LEN - 1` positions before
+/// it (oldest first, each with its position's path), the input-dependent taps there, and the
+/// convolution weights of the anchor's head.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RelOpening {
+    pub rel_y: Vec<LeafChunk>,
+    pub sink_y: Vec<LeafChunk>,
+    pub gate_y: Vec<LeafChunk>,
+    pub q_clip: (EntryOpening, ChunkRange),
+    pub rel_clip: (EntryOpening, ChunkRange),
+    pub bias: (EntryOpening, ChunkRange),
+    pub tap_paths: Vec<Vec<Hash>>,
+    pub k_taps: Vec<Vec<LeafChunk>>,
+    pub v_taps: Vec<Vec<LeafChunk>>,
+    pub k_dyn: Vec<LeafChunk>,
+    pub v_dyn: Vec<LeafChunk>,
+    pub k_conv: (EntryOpening, ChunkRange),
+    pub v_conv: (EntryOpening, ChunkRange),
 }
 
 /// A selection leaf of a position: the chosen pools, and its paths to the position root.
@@ -473,6 +539,39 @@ impl W {
                 }
                 self.range(row);
             }
+            LinkOpening::Mix { layer, states, query, norm, ctrl } => {
+                self.u8(7);
+                self.entry(layer);
+                self.mix_states(states);
+                self.weights(query);
+                self.weights(norm);
+                match ctrl {
+                    Some(c) => {
+                        self.u8(1);
+                        self.mix_states(&c.bank);
+                        self.weights(&c.msg_query);
+                        self.leaf_bytes(&c.gain);
+                        self.leaf_bytes(&c.forget);
+                    }
+                    None => self.u8(0),
+                }
+            }
+        }
+    }
+    fn mix_states(&mut self, v: &[MixState]) {
+        self.u8(v.len() as u8);
+        for st in v {
+            match st {
+                MixState::Leaf(b) => {
+                    self.u8(0);
+                    self.leaf_bytes(b);
+                }
+                MixState::Embd { embd, norm } => {
+                    self.u8(1);
+                    self.weights(embd);
+                    self.weights(norm);
+                }
+            }
         }
     }
     fn hc_source(&mut self, s: &HcSource) {
@@ -505,6 +604,7 @@ impl W {
                 self.entry(e);
                 self.range(r);
             }
+            ResidSrc::None => self.u8(2),
         }
         match &p.add {
             ResidAdd::Chunk(c) => {
@@ -560,6 +660,29 @@ impl W {
                     }
                     None => self.u8(0),
                 }
+            }
+            ResidAdd::Conv { taps, weight } => {
+                self.u8(5);
+                self.u8(taps.len() as u8);
+                for t in taps {
+                    self.leaf_chunk(&t.y);
+                    self.hashes(&t.pos_path);
+                }
+                self.weights(weight);
+            }
+            ResidAdd::LoopMoe(m) => {
+                self.u8(6);
+                self.leaf_bytes(&m.scores);
+                self.weights(&m.bias);
+                self.bytes32(&m.ids.chunk);
+                self.hashes(&m.ids.chunk_path);
+                self.u8(m.slots.len() as u8);
+                for c in &m.slots {
+                    self.leaf_chunk(c);
+                }
+                self.weights(&m.router_row);
+                self.entry(&m.gate);
+                self.leaf_bytes(&m.x);
             }
         }
     }
@@ -650,8 +773,33 @@ impl R<'_> {
                 let map = (0..nm).map(|_| self.range()).collect::<Option<Vec<_>>>()?;
                 LinkOpening::Engram { layer, prev, map, row: self.range()? }
             }
+            7 => {
+                let layer = self.entry()?;
+                let states = self.mix_states()?;
+                let query = self.weights()?;
+                let norm = self.weights()?;
+                let ctrl = match self.u8()? {
+                    0 => None,
+                    1 => Some(Box::new(CtrlOpening { bank: self.mix_states()?, msg_query: self.weights()?, gain: self.leaf_bytes()?, forget: self.leaf_bytes()? })),
+                    _ => return None,
+                };
+                LinkOpening::Mix { layer, states, query, norm, ctrl }
+            }
             _ => return None,
         })
+    }
+    fn mix_states(&mut self) -> Option<Vec<MixState>> {
+        let n = self.u8()? as usize;
+        if n > crate::manifest::MIX_MAX {
+            return None;
+        }
+        (0..n)
+            .map(|_| match self.u8()? {
+                0 => Some(MixState::Leaf(self.leaf_bytes()?)),
+                1 => Some(MixState::Embd { embd: self.weights()?, norm: self.weights()? }),
+                _ => None,
+            })
+            .collect()
     }
     fn hc_source(&mut self) -> Option<HcSource> {
         Some(match self.u8()? {
@@ -671,6 +819,7 @@ impl R<'_> {
         let src = match self.u8()? {
             0 => ResidSrc::Chunk(self.leaf_chunk()?),
             1 => ResidSrc::Token(self.entry()?, self.range()?),
+            2 => ResidSrc::None,
             _ => return None,
         };
         let add = match self.u8()? {
@@ -712,6 +861,21 @@ impl R<'_> {
                 };
                 ResidAdd::Hc(Box::new(HcAdd { o, streams, mixes, base, moe }))
             }
+            5 => {
+                let n = self.u8()? as usize;
+                if n > crate::manifest::CONV_LEN {
+                    return None;
+                }
+                let taps = (0..n).map(|_| Some(ConvTap { y: self.leaf_chunk()?, pos_path: self.hashes()? })).collect::<Option<Vec<_>>>()?;
+                ResidAdd::Conv { taps, weight: self.weights()? }
+            }
+            6 => {
+                let (scores, bias) = (self.leaf_bytes()?, self.weights()?);
+                let ids = ExpertIds { chunk: self.bytes32()?, chunk_path: self.hashes()? };
+                let n = self.u8()? as usize;
+                let slots = (0..n).map(|_| self.leaf_chunk()).collect::<Option<Vec<_>>>()?;
+                ResidAdd::LoopMoe(Box::new(HcMoe { scores, bias, ids, slots, router_row: self.weights()?, gate: self.entry()?, x: self.leaf_bytes()? }))
+            }
             _ => return None,
         };
         Some(ResidPoint { n_ubatch, tok, pos_path, meta_path, layer, product, dst, src, add })
@@ -722,10 +886,11 @@ impl Opening {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(Vec::new());
         let chain = !self.links.is_empty() || self.resid.is_some();
+        let pre = self.prefix.as_ref().is_some_and(|p| p.pre_norm != Default::default());
         w.u8(if chain && self.roots.is_some() {
-            VERSION_ROOTS
+            if pre { VERSION_ROOTS_PRE } else { VERSION_ROOTS }
         } else if chain {
-            VERSION_CHAIN
+            if pre { VERSION_CHAIN_PRE } else { VERSION_CHAIN }
         } else if self.prefix.is_some() {
             VERSION_PREFIX
         } else {
@@ -748,7 +913,11 @@ impl Opening {
             }
         }
         if let Some(p) = &self.prefix {
-            w.prefix_point(p);
+            if pre && chain {
+                w.prefix_point_pre(p);
+            } else {
+                w.prefix_point(p);
+            }
         }
         if let Some(p) = &self.resid {
             w.resid(p);
@@ -770,12 +939,13 @@ impl Opening {
         }
         let mut r = R { b, o: 0 };
         let version = r.u8()?;
-        if !matches!(version, VERSION | VERSION_PREFIX | VERSION_CHAIN | VERSION_ROOTS) {
+        if !matches!(version, VERSION | VERSION_PREFIX | VERSION_CHAIN | VERSION_ROOTS | VERSION_CHAIN_PRE | VERSION_ROOTS_PRE) {
             return None;
         }
-        let chain = matches!(version, VERSION_CHAIN | VERSION_ROOTS);
+        let chain = matches!(version, VERSION_CHAIN | VERSION_ROOTS | VERSION_CHAIN_PRE | VERSION_ROOTS_PRE);
+        let pre = matches!(version, VERSION_CHAIN_PRE | VERSION_ROOTS_PRE);
         let response_txid: Hash = r.take(32)?.try_into().ok()?;
-        let roots = if version == VERSION_ROOTS { Some((r.take(32)?.try_into().ok()?, r.take(32)?.try_into().ok()?)) } else { None };
+        let roots = if matches!(version, VERSION_ROOTS | VERSION_ROOTS_PRE) { Some((r.take(32)?.try_into().ok()?, r.take(32)?.try_into().ok()?)) } else { None };
         let n = r.u8()? as usize;
         let mut points = Vec::with_capacity(n);
         for _ in 0..n {
@@ -792,7 +962,11 @@ impl Opening {
         } else {
             Vec::new()
         };
-        let prefix = if version >= VERSION_PREFIX { Some(r.prefix_point()?) } else { None };
+        let prefix = match (version, pre) {
+            (_, true) => Some(r.prefix_point_pre()?),
+            (v, false) if v >= VERSION_PREFIX => Some(r.prefix_point()?),
+            _ => None,
+        };
         let resid = if chain && r.o < b.len() { Some(r.resid()?) } else { None };
         (r.o == b.len()).then_some(Opening { response_txid, points, prefix, links, experts, resid, roots })
     }
@@ -916,7 +1090,7 @@ pub fn attn_path(body: &[u8]) -> Option<Vec<u64>> {
 /// Wraps an unseeded opening body into the seeded envelope naming `seed_block`.
 pub fn seeded(body: &[u8], seed_block: &Hash) -> Option<Vec<u8>> {
     let version = *body.first()?;
-    if !matches!(version, VERSION | VERSION_PREFIX | VERSION_CHAIN | VERSION_ATTN | VERSION_RECUR | VERSION_ROOTS | VERSION_RESID | VERSION_DECISION | VERSION_SEL | VERSION_COMP | VERSION_ATTN_COMP | VERSION_COMP_SEL | VERSION_ENGRAM | VERSION_CHAIN_PART | VERSION_SEL_PART) || body.len() < 33 {
+    if !matches!(version, VERSION | VERSION_PREFIX | VERSION_CHAIN | VERSION_ATTN | VERSION_RECUR | VERSION_ROOTS | VERSION_RESID | VERSION_DECISION | VERSION_SEL | VERSION_COMP | VERSION_ATTN_COMP | VERSION_COMP_SEL | VERSION_ENGRAM | VERSION_CHAIN_PART | VERSION_SEL_PART | VERSION_CHAIN_PRE | VERSION_ROOTS_PRE) || body.len() < 33 {
         return None;
     }
     let mut v = Vec::with_capacity(body.len() + 33);
@@ -971,6 +1145,39 @@ impl AttnOpening {
             w.hashes(&s.leaf_path);
             w.hashes(&s.pos_path);
         }
+        if let Some(r) = &self.rel {
+            w.u8(2);
+            for list in [&r.rel_y, &r.sink_y, &r.gate_y] {
+                w.u8(list.len() as u8);
+                for c in list {
+                    w.leaf_chunk(c);
+                }
+            }
+            w.weights(&r.q_clip);
+            w.weights(&r.rel_clip);
+            w.weights(&r.bias);
+            w.u8(r.tap_paths.len() as u8);
+            for p in &r.tap_paths {
+                w.hashes(p);
+            }
+            for taps in [&r.k_taps, &r.v_taps] {
+                w.u8(taps.len() as u8);
+                for list in taps {
+                    w.u8(list.len() as u8);
+                    for c in list {
+                        w.leaf_chunk(c);
+                    }
+                }
+            }
+            for list in [&r.k_dyn, &r.v_dyn] {
+                w.u8(list.len() as u8);
+                for c in list {
+                    w.leaf_chunk(c);
+                }
+            }
+            w.weights(&r.k_conv);
+            w.weights(&r.v_conv);
+        }
         w.0
     }
 
@@ -1006,11 +1213,48 @@ impl AttnOpening {
         let parent_path = r.hashes()?;
         let partials = r.bytes32()?;
         let lse = r.seq_span()?;
-        let sel = match r.o == b.len() {
-            true => None,
-            false if r.u8()? == 1 => Some(SelOpening { bytes: r.bytes32()?, leaf_path: r.hashes()?, pos_path: r.hashes()? }),
-            false => return None,
-        };
+        let (mut sel, mut rel) = (None, None);
+        while r.o < b.len() {
+            match r.u8()? {
+                1 if sel.is_none() && rel.is_none() => sel = Some(SelOpening { bytes: r.bytes32()?, leaf_path: r.hashes()?, pos_path: r.hashes()? }),
+                2 if rel.is_none() => {
+                    let mut chunks = || -> Option<Vec<LeafChunk>> {
+                        let n = r.u8()? as usize;
+                        (0..n).map(|_| r.leaf_chunk()).collect()
+                    };
+                    let (rel_y, sink_y, gate_y) = (chunks()?, chunks()?, chunks()?);
+                    let (q_clip, rel_clip, bias) = (r.weights()?, r.weights()?, r.weights()?);
+                    let np = r.u8()? as usize;
+                    if np >= crate::manifest::CONV_LEN {
+                        return None;
+                    }
+                    let tap_paths = (0..np).map(|_| r.hashes()).collect::<Option<Vec<_>>>()?;
+                    let mut taps2 = [Vec::new(), Vec::new()];
+                    for t in taps2.iter_mut() {
+                        let n = r.u8()? as usize;
+                        if n >= crate::manifest::CONV_LEN {
+                            return None;
+                        }
+                        *t = (0..n)
+                            .map(|_| {
+                                let m = r.u8()? as usize;
+                                (0..m).map(|_| r.leaf_chunk()).collect::<Option<Vec<_>>>()
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                    }
+                    let [k_taps, v_taps] = taps2;
+                    let mut dyn2 = [Vec::new(), Vec::new()];
+                    for d in dyn2.iter_mut() {
+                        let n = r.u8()? as usize;
+                        *d = (0..n).map(|_| r.leaf_chunk()).collect::<Option<Vec<_>>>()?;
+                    }
+                    let [k_dyn, v_dyn] = dyn2;
+                    let (k_conv, v_conv) = (r.weights()?, r.weights()?);
+                    rel = Some(Box::new(RelOpening { rel_y, sink_y, gate_y, q_clip, rel_clip, bias, tap_paths, k_taps, v_taps, k_dyn, v_dyn, k_conv, v_conv }));
+                }
+                _ => return None,
+            }
+        }
         let o = AttnOpening {
             response_txid,
             pos_root,
@@ -1034,6 +1278,7 @@ impl AttnOpening {
             partials,
             lse,
             sel,
+            rel,
         };
         (r.o == b.len()).then_some(o)
     }
@@ -1147,6 +1392,10 @@ impl ChainPart {
             w.expert_ids(p.experts.as_ref());
         }
         match &self.prefix {
+            Some(p) if p.pre_norm != Default::default() => {
+                w.u8(2);
+                w.prefix_point_pre(p);
+            }
             Some(p) => {
                 w.u8(1);
                 w.prefix_point(p);
@@ -1180,6 +1429,7 @@ impl ChainPart {
         let prefix = match r.u8()? {
             0 => None,
             1 => Some(r.prefix_point()?),
+            2 => Some(r.prefix_point_pre()?),
             _ => return None,
         };
         (r.o == b.len()).then_some(ChainPart { response_txid, roots, points, prefix })
@@ -1287,6 +1537,13 @@ impl W {
         self.range(&p.norm.1);
     }
 
+    /// [`W::prefix_point`] followed by the embedding pre-norm.
+    fn prefix_point_pre(&mut self, p: &PrefixPoint) {
+        self.prefix_point(p);
+        self.entry(&p.pre_norm.0);
+        self.range(&p.pre_norm.1);
+    }
+
     fn expert_ids(&mut self, e: Option<&ExpertIds>) {
         match e {
             Some(e) => {
@@ -1337,7 +1594,14 @@ impl R<'_> {
             x_path: self.hashes()?,
             embd: (self.entry()?, self.range()?),
             norm: (self.entry()?, self.range()?),
+            pre_norm: Default::default(),
         })
+    }
+
+    fn prefix_point_pre(&mut self) -> Option<PrefixPoint> {
+        let p = self.prefix_point()?;
+        let pre_norm = (self.entry()?, self.range()?);
+        (pre_norm != Default::default()).then_some(PrefixPoint { pre_norm, ..p })
     }
 
     /// `None` on a malformed field, `Some(None)` when the point carries no expert ids.
@@ -1586,11 +1850,28 @@ mod resid_opening_tests {
             resid: None,
             roots: Some(([5; 32], [6; 32])),
         };
-        for o in [base.clone(), Opening { resid: Some(point()), ..base }] {
+        for o in [base.clone(), Opening { resid: Some(point()), ..base.clone() }] {
             let b = o.encode();
             assert_eq!(b[0], VERSION_ROOTS);
             assert_eq!(Opening::decode(&b), Some(o));
         }
+        // a prefix with the embedding pre-norm takes its own versions, the rest keeps its bytes
+        let pre = PrefixPoint { pre_norm: (EntryOpening { index: 9, bytes: vec![7; 40], path: vec![[8; 32]; 3] }, ChunkRange { first_chunk: 11, chunks: vec![3; 64], proof: vec![[4; 32]; 2] }), ..Default::default() };
+        let with_pre = Opening { prefix: Some(pre.clone()), ..base.clone() };
+        let b = with_pre.encode();
+        assert_eq!(b[0], VERSION_ROOTS_PRE);
+        assert_eq!(Opening::decode(&b), Some(with_pre.clone()));
+        let no_roots = Opening { roots: None, ..with_pre };
+        let b = no_roots.encode();
+        assert_eq!(b[0], VERSION_CHAIN_PRE);
+        assert_eq!(Opening::decode(&b), Some(no_roots));
+        let mut plain = base.encode();
+        assert_eq!(plain[0], VERSION_ROOTS);
+        plain[0] = VERSION_ROOTS_PRE;
+        assert_eq!(Opening::decode(&plain), None);
+        let part = ChainPart { response_txid: [2; 32], roots: None, points: Vec::new(), prefix: Some(pre) };
+        let b = part.encode();
+        assert_eq!(ChainPart::decode(&b), Some(part));
     }
 }
 
@@ -1628,6 +1909,7 @@ mod attn_opening_tests {
             partials: vec![15; 264 * 3],
             lse: span(22, 1024),
             sel: None,
+            rel: None,
         }
     }
 

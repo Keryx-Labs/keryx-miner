@@ -179,6 +179,15 @@ fn glu(op: u8, g: f64) -> Option<(f64, f64)> {
     }
 }
 
+/// SITU halves and their derivatives: `(f(g), f'(g), U(u), U'(u))`, the output being `f(g) U(u)`.
+pub fn situ(g: f64, u: f64) -> (f64, f64, f64, f64) {
+    let (b, lb) = (manifest::SITU_BETA, manifest::SITU_LINEAR_BETA);
+    let s = 1.0 / (1.0 + libm::exp(-g));
+    let tg = libm::tanh(g / b);
+    let tu = libm::tanh(u / lb);
+    (b * tg * s, (1.0 - tg * tg) * s + b * tg * s * (1.0 - s), lb * tu, 1.0 - tu * tu)
+}
+
 /// Verify point `i` of an opening.
 pub fn verify_point(tier: &TierCtx, resp: &ResponseCtx, seed: &Hash, i: u32, p: &Point) -> Result<Report, Fail> {
     verify_point_at(tier, resp, seed, i, p, &PosShape::stage1(tier.n_products), None).map(|(r, _)| r)
@@ -379,7 +388,11 @@ fn verify_point_rows(
         } else {
             (dot_row(&g_entry, &p.rows[0], row)?, dot_row(up.as_ref().unwrap(), &p.rows[1], row)?)
         };
-        if g_entry.glu_op == manifest::GLU_SWIGLU_CLAMP {
+        if g_entry.glu_op == manifest::GLU_SITU {
+            let (f, df, u, du) = situ(rg.y_hat, ru.y_hat);
+            let h = f * u;
+            (h, EPS * ((df * u).abs() * rg.scale + (f * du).abs() * ru.scale) + EPS_GEGLU * h.abs())
+        } else if g_entry.glu_op == manifest::GLU_SWIGLU_CLAMP {
             let l = manifest::SWIGLU_CLAMP_LIMIT;
             let (g, u) = (rg.y_hat.min(l), ru.y_hat.clamp(-l, l));
             let (f, df) = glu(manifest::GLU_SWIGLU, g).ok_or(Fail::Unsupported)?;
@@ -401,6 +414,19 @@ fn verify_point_rows(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn situ_matches_its_definition_and_derivatives() {
+        let f = |g: f64| 4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp());
+        let u = |x: f64| 25.0 * (x / 25.0).tanh();
+        for &(g, x) in &[(-6.0, -40.0), (-0.3, 0.2), (0.0, 0.0), (1.7, 3.0), (9.0, 80.0)] {
+            let (fg, dfg, ux, dux) = situ(g, x);
+            assert!((fg - f(g)).abs() < 1e-12 && (ux - u(x)).abs() < 1e-12);
+            let h = 1e-6;
+            assert!((dfg - (f(g + h) - f(g - h)) / (2.0 * h)).abs() < 1e-6, "{g}");
+            assert!((dux - (u(x + h) - u(x - h)) / (2.0 * h)).abs() < 1e-6, "{x}");
+        }
+    }
 
     #[test]
     fn batched_inputs_take_the_q8_1_layout_of_their_weight_type() {

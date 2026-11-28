@@ -146,6 +146,45 @@ pub fn partial(arith: Arith, q: &[f64], scale: f64, keys: &[Vec<f32>], values: &
     o.iter().all(|a| a.is_finite()).then_some(Partial { o, m, l })
 }
 
+/// [`partial`] with `bias[j]` added to the scaled score of key `j`.
+pub fn partial_biased(arith: Arith, q: &[f64], scale: f64, keys: &[Vec<f32>], values: &[Vec<f32>], bias: &[f64]) -> Option<Partial> {
+    if keys.is_empty() || keys.len() != values.len() || keys.len() != bias.len() || keys.iter().any(|k| k.len() != q.len()) {
+        return None;
+    }
+    let d = values[0].len();
+    if values.iter().any(|v| v.len() != d) || bias.iter().any(|b| !b.is_finite()) {
+        return None;
+    }
+    let h = |x: f32| match arith {
+        Arith::F16 => crate::f16::round(x) as f64,
+        _ => x as f64,
+    };
+    let (qv, sc) = match arith {
+        Arith::Exact => (q.to_vec(), scale),
+        Arith::Q8Query => (q8_1_query(q, scale)?, scale),
+        Arith::F16 => {
+            let sh = f16_round(scale);
+            (q.iter().map(|&x| f16_round(f16_round(x) * sh)).collect(), 1.0)
+        }
+    };
+    let scores: Vec<f64> = keys.iter().zip(bias).map(|(k, b)| qv.iter().zip(k).map(|(&a, &x)| a * h(x)).sum::<f64>() * sc + b).collect();
+    let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return None;
+    }
+    let w: Vec<f64> = scores.iter().map(|&x| libm::exp(x - m)).collect();
+    let l: f64 = w.iter().sum();
+    let mut o = vec![0f64; d];
+    for (&wi, v) in w.iter().zip(values) {
+        let wi = if arith == Arith::F16 { f16_round(wi) } else { wi };
+        for (a, &x) in o.iter_mut().zip(v) {
+            *a += wi * h(x);
+        }
+    }
+    o.iter_mut().for_each(|a| *a /= l);
+    o.iter().all(|a| a.is_finite()).then_some(Partial { o, m, l })
+}
+
 /// Shape of the attention of a layer.
 #[derive(Clone, Copy, Debug)]
 pub struct AttnShape {

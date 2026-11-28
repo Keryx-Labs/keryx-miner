@@ -338,7 +338,7 @@ mod tests {
     fn the_envelope_round_trips() {
         use crate::manifest::{Chain, LayerLinks, NONE, chain_bytes};
         let e = links(&[1, 2, 3], &[0; 64]);
-        let inner = LayerLinks { layer: 1, proj: 4, down: 9, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None };
+        let inner = LayerLinks { layer: 1, proj: 4, down: 9, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None };
         let c = Chain::Layer(LayerLinks { engram: Some(e), ..inner });
         let mut ent = vec![1u8, 0, b'x'];
         ent.extend_from_slice(&[0u8; 44]);

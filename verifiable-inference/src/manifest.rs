@@ -18,6 +18,10 @@ pub const GLU_GEGLU: u8 = 2;
 /// SwiGLU with the gate clamped above and the up clamped on both sides at `SWIGLU_CLAMP_LIMIT`.
 pub const GLU_SWIGLU_CLAMP: u8 = 7;
 pub const SWIGLU_CLAMP_LIMIT: f64 = 10.0;
+/// `beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb)` with `beta = SITU_BETA`, `lb = SITU_LINEAR_BETA`.
+pub const GLU_SITU: u8 = 8;
+pub const SITU_BETA: f64 = 4.0;
+pub const SITU_LINEAR_BETA: f64 = 25.0;
 pub const NONE: u32 = u32::MAX;
 pub const ROLE_LAYER: u8 = 5;
 /// F32 router weights: `m` rows (experts) of `k` values.
@@ -49,6 +53,17 @@ pub const LINK_NORMED: u8 = 20;
 pub const LINK_HC_HEAD: u8 = 21;
 /// Input of the n-gram lookup product: the table rows the position's n-gram hashes to.
 pub const LINK_ENGRAM: u8 = 22;
+/// Attention input `src` (0 = query, 1 = key, 2 = value) of a block-residual layer: the mix of
+/// its earlier block outputs and its input, through the pass controller when it has one, normed.
+pub const LINK_MIX_ATTN: u8 = 23;
+/// FFN input of a block-residual layer, as [`LINK_MIX_ATTN`].
+pub const LINK_MIX_FFN: u8 = 24;
+/// Input of the down product of pass controller `src` (0..4): the mixed layer input and the
+/// message of the previous pass, each RMS-normalized without weight, concatenated.
+pub const LINK_LOOP_CTRL: u8 = 25;
+/// Head input of a block-residual model: the mix of the last blocks and the last layer output
+/// with the output query `src`, normed.
+pub const LINK_MIX_HEAD: u8 = 26;
 
 const TAG_NONE: u8 = 0;
 const TAG_PRODUCT: u8 = 1;
@@ -83,6 +98,11 @@ const TAG_HC1: u8 = 18;
 const HC1_FIELDS: usize = HC_FIELDS + 6;
 /// A layer whose routed experts are gated by another function than the bias implies.
 const TAG_GATING: u8 = 19;
+/// An execution slot of a looped block-residual model, wrapping its links.
+const TAG_LOOP: u8 = 20;
+/// An attention layer with a relative-position bias, per-query sinks, clipped queries and keys and
+/// convolved keys and values, wrapping its links.
+const TAG_REL: u8 = 21;
 pub const GATING_SQRT_SOFTPLUS: u32 = 4;
 
 /// Source of a product's input.
@@ -110,6 +130,190 @@ pub struct LayerLinks {
     pub dsa: Option<DsaLinks>,
     pub comp: Option<CompLinks>,
     pub engram: Option<EngramLinks>,
+    pub looped: Option<LoopLinks>,
+    pub rel: Option<RelLinks>,
+}
+
+/// Relative-position attention of a layer (no rotary embedding). The query of head `h` is
+/// `clip(q_h * q_clip_h, qk_clip)`, the key `clip(conv(k), qk_clip)`, the value
+/// `rms_norm(conv(v))`; the score of key `j` gets `bias_h(t, j) = (rel_bias . r_h)[dist] - sink_h`
+/// with `r_h = clip(rel_h * rel_clip_h, rel_clip_t)`, `dist = t - j` below `extent` and `extent`
+/// (a zero column) beyond; a zero sink logit joins the softmax. On full-attention layers
+/// (`swa_window == 0`) the query and `r` are scaled by `tau(t) = 1 + alpha log(max(1, (t + 1) / floor))`.
+/// `clip(x, c)` scales a row down to an L2 norm of at most `c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelLinks {
+    /// Products of the relative projection, the per-head sink logit and the output gate.
+    pub rel: u32,
+    pub sink: u32,
+    pub gate: u32,
+    /// F32 entries of the query clip scale (`head_dim` per head), the relative clip scale
+    /// (`n_rel` per head) and the bias table (`n_rel` per distance, `extent` distances).
+    pub q_clip: u32,
+    pub rel_clip: u32,
+    pub rel_bias: u32,
+    /// f32 bits of the L2 clip thresholds.
+    pub qk_clip: u32,
+    pub rel_clip_t: u32,
+    pub n_rel: u32,
+    pub extent: u32,
+    /// `tau` floor and f32 bits of its alpha.
+    pub log_floor: u32,
+    pub log_alpha: u32,
+    /// F32 entries of the key and value convolutions (`CONV_LEN` taps per channel).
+    pub k_conv: u32,
+    pub v_conv: u32,
+    /// Products of the per-head input-dependent taps of the key and value convolutions; `NONE` =
+    /// static taps only.
+    pub k_dyn: u32,
+    pub v_dyn: u32,
+}
+
+/// Fields of a relative-attention descriptor.
+pub const REL_FIELDS: usize = 16;
+
+impl RelLinks {
+    pub fn fields(&self) -> [u32; REL_FIELDS] {
+        [
+            self.rel, self.sink, self.gate, self.q_clip, self.rel_clip, self.rel_bias, self.qk_clip, self.rel_clip_t, self.n_rel, self.extent,
+            self.log_floor, self.log_alpha, self.k_conv, self.v_conv, self.k_dyn, self.v_dyn,
+        ]
+    }
+
+    pub fn from_fields(f: [u32; REL_FIELDS]) -> Self {
+        let [rel, sink, gate, q_clip, rel_clip, rel_bias, qk_clip, rel_clip_t, n_rel, extent, log_floor, log_alpha, k_conv, v_conv, k_dyn, v_dyn] = f;
+        Self { rel, sink, gate, q_clip, rel_clip, rel_bias, qk_clip, rel_clip_t, n_rel, extent, log_floor, log_alpha, k_conv, v_conv, k_dyn, v_dyn }
+    }
+
+    /// `tau(t)`.
+    pub fn tau(&self, t: u64) -> f64 {
+        let x = ((t + 1) as f64 / self.log_floor.max(1) as f64).max(1.0);
+        1.0 + f32::from_bits(self.log_alpha) as f64 * libm::log(x)
+    }
+}
+
+/// Largest number of states a block-residual mix reads (earlier block outputs and the input).
+pub const MIX_MAX: usize = 6;
+/// Block state standing for the normed token embedding.
+pub const STATE_EMBD: u32 = NONE - 1;
+/// Pass controllers of a looped layer: query, key, value and FFN inputs.
+pub const LOOP_CTRLS: usize = 4;
+
+/// Execution slot of a looped block-residual model. Layer `layer` of the chain is the slot; its
+/// weights are those of physical layer `phys`. States name the output (`Resid::Out` leaf) of a
+/// slot, or [`STATE_EMBD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopLinks {
+    pub phys: u32,
+    /// 0 for the first pass and the layers outside the loop.
+    pub pass: u32,
+    /// Slot executed just before, whose output is this slot's input; [`STATE_EMBD`] for the first.
+    pub prev: u32,
+    /// 1 = the layer opens a residual block: its input joins the blocks and its attention output
+    /// starts the stream alone.
+    pub block_start: u32,
+    /// F32 entry of the attention mix queries and their count (1, or 3 for query, key and
+    /// value); `NONE` = the input is used as is.
+    pub attn_query: u32,
+    pub n_attn_query: u32,
+    /// F32 entry of the FFN mix query.
+    pub ffn_query: u32,
+    /// Earlier block outputs the attention mix reads, oldest first.
+    pub n_blocks: u32,
+    pub blocks: [u32; MIX_MAX],
+    /// F32 entry of the message queries of the pass controllers; `NONE` = no controller.
+    pub msg_query: u32,
+    /// States of the previous pass the messages mix, oldest first, its output last.
+    pub n_bank: u32,
+    pub bank: [u32; MIX_MAX],
+    /// Ranks of the down, gain and forget products of each controller.
+    pub ctrl_down: [u32; LOOP_CTRLS],
+    pub ctrl_gain: [u32; LOOP_CTRLS],
+    pub ctrl_forget: [u32; LOOP_CTRLS],
+    /// F32 entry of the token embedding norm, giving [`STATE_EMBD`].
+    pub embd_norm: u32,
+    /// F32 entry of the output mix query on the last slot executed; `NONE` elsewhere.
+    pub out_query: u32,
+    /// F32 entries of the causal convolutions on the attention and FFN outputs: `CONV_LEN` taps
+    /// per channel.
+    pub attn_conv: u32,
+    pub ffn_conv: u32,
+}
+
+/// Taps of a block-residual output convolution.
+pub const CONV_LEN: usize = 4;
+
+/// Fields of a loop descriptor.
+pub const LOOP_FIELDS: usize = 14 + 2 * MIX_MAX + 3 * LOOP_CTRLS;
+
+impl LoopLinks {
+    pub fn fields(&self) -> [u32; LOOP_FIELDS] {
+        let mut f = [0u32; LOOP_FIELDS];
+        f[..8].copy_from_slice(&[self.phys, self.pass, self.prev, self.block_start, self.attn_query, self.n_attn_query, self.ffn_query, self.n_blocks]);
+        f[8..8 + MIX_MAX].copy_from_slice(&self.blocks);
+        f[8 + MIX_MAX] = self.msg_query;
+        f[9 + MIX_MAX] = self.n_bank;
+        let b = 10 + MIX_MAX;
+        f[b..b + MIX_MAX].copy_from_slice(&self.bank);
+        let c = b + MIX_MAX;
+        f[c..c + LOOP_CTRLS].copy_from_slice(&self.ctrl_down);
+        f[c + LOOP_CTRLS..c + 2 * LOOP_CTRLS].copy_from_slice(&self.ctrl_gain);
+        f[c + 2 * LOOP_CTRLS..c + 3 * LOOP_CTRLS].copy_from_slice(&self.ctrl_forget);
+        f[c + 3 * LOOP_CTRLS] = self.embd_norm;
+        f[c + 3 * LOOP_CTRLS + 1] = self.out_query;
+        f[c + 3 * LOOP_CTRLS + 2] = self.attn_conv;
+        f[c + 3 * LOOP_CTRLS + 3] = self.ffn_conv;
+        f
+    }
+
+    pub fn from_fields(f: [u32; LOOP_FIELDS]) -> Option<Self> {
+        let b = 10 + MIX_MAX;
+        let c = b + MIX_MAX;
+        let l = Self {
+            phys: f[0],
+            pass: f[1],
+            prev: f[2],
+            block_start: f[3],
+            attn_query: f[4],
+            n_attn_query: f[5],
+            ffn_query: f[6],
+            n_blocks: f[7],
+            blocks: f[8..8 + MIX_MAX].try_into().unwrap(),
+            msg_query: f[8 + MIX_MAX],
+            n_bank: f[9 + MIX_MAX],
+            bank: f[b..b + MIX_MAX].try_into().unwrap(),
+            ctrl_down: f[c..c + LOOP_CTRLS].try_into().unwrap(),
+            ctrl_gain: f[c + LOOP_CTRLS..c + 2 * LOOP_CTRLS].try_into().unwrap(),
+            ctrl_forget: f[c + 2 * LOOP_CTRLS..c + 3 * LOOP_CTRLS].try_into().unwrap(),
+            embd_norm: f[c + 3 * LOOP_CTRLS],
+            out_query: f[c + 3 * LOOP_CTRLS + 1],
+            attn_conv: f[c + 3 * LOOP_CTRLS + 2],
+            ffn_conv: f[c + 3 * LOOP_CTRLS + 3],
+        };
+        let unused_none = |a: &[u32; MIX_MAX], n: u32| a[n as usize..].iter().all(|&v| v == NONE);
+        let ok = l.block_start <= 1
+            && matches!(l.n_attn_query, 0 | 1 | 3)
+            && (l.attn_query == NONE) == (l.n_attn_query == 0)
+            // the mix reads at most MIX_MAX states: the blocks and the input
+            && (l.n_blocks as usize) < MIX_MAX
+            && unused_none(&l.blocks, l.n_blocks)
+            && (l.n_bank as usize) <= MIX_MAX
+            && unused_none(&l.bank, l.n_bank)
+            && (l.msg_query == NONE) == (l.n_bank == 0)
+            && (l.msg_query == NONE) == (l.pass == 0)
+            && [l.ctrl_down, l.ctrl_gain, l.ctrl_forget].iter().all(|r| r.iter().all(|&v| (v == NONE) == (l.msg_query == NONE)));
+        ok.then_some(l)
+    }
+
+    /// States the FFN mix reads before its input: the attention blocks, plus this layer's input
+    /// when it opens a block.
+    pub fn ffn_blocks(&self) -> Vec<u32> {
+        let mut v = self.blocks[..self.n_blocks as usize].to_vec();
+        if self.block_start == 1 {
+            v.push(self.prev);
+        }
+        v
+    }
 }
 
 /// N-gram table lookup added to a layer's input streams: each token hashes itself and its
@@ -582,6 +786,31 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                 _ => None,
             }
         }
+        Some(&TAG_LOOP) => {
+            let mut f = [0u32; LOOP_FIELDS];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = u32a(1 + 4 * i)?;
+            }
+            let head = 1 + 4 * LOOP_FIELDS;
+            let lp = LoopLinks::from_fields(f)?;
+            match parse_chain(b.get(head..)?)? {
+                (Chain::Layer(l), len) if l.looped.is_none() && l.hc.is_none() && l.engram.is_none() => {
+                    Some((Chain::Layer(LayerLinks { looped: Some(lp), ..l }), head + len))
+                }
+                _ => None,
+            }
+        }
+        Some(&TAG_REL) => {
+            let mut f = [0u32; REL_FIELDS];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = u32a(1 + 4 * i)?;
+            }
+            let head = 1 + 4 * REL_FIELDS;
+            match parse_chain(b.get(head..)?)? {
+                (Chain::Layer(l), len) if l.rel.is_none() && l.attn.is_some() && l.hc.is_none() => Some((Chain::Layer(LayerLinks { rel: Some(RelLinks::from_fields(f)), ..l }), head + len)),
+                _ => None,
+            }
+        }
         Some(&TAG_GATING) => {
             let g = u32a(1)?;
             match parse_chain(b.get(5..)?)? {
@@ -667,7 +896,7 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                     attn,
                     recur,
                     hc: None,
-                    dsa: None, comp: None, engram: None,
+                    dsa: None, comp: None, engram: None, looped: None, rel: None,
                 }),
                 base + if attn.is_some() { 4 * ATTN_FIELDS } else { 0 } + if recur.is_some() { 4 * RECUR_FIELDS } else { 0 },
             ))
@@ -687,6 +916,20 @@ pub fn chain_bytes(c: &Chain) -> Vec<u8> {
             b.push(p.link);
             b.extend_from_slice(&p.norm.to_le_bytes());
             b.extend_from_slice(&p.src.to_le_bytes());
+        }
+        Chain::Layer(l) if l.looped.is_some() => {
+            b.push(TAG_LOOP);
+            for v in l.looped.unwrap().fields() {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { looped: None, ..*l })));
+        }
+        Chain::Layer(l) if l.rel.is_some() => {
+            b.push(TAG_REL);
+            for v in l.rel.unwrap().fields() {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { rel: None, ..*l })));
         }
         Chain::Layer(l) if l.moe.is_some_and(|m| m.gating != 0) => {
             b.push(TAG_GATING);
@@ -865,7 +1108,7 @@ mod tests {
     #[test]
     fn a_gated_moe_layer_round_trips_and_ungated_layers_keep_their_bytes() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 1.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
-        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None };
+        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None };
         let plain = chain_bytes(&Chain::Layer(l));
         let gated = Chain::Layer(LayerLinks { moe: Some(MoeLinks { gating: GATING_SQRT_SOFTPLUS, ..moe }), ..l });
         let b = chain_bytes(&gated);
@@ -878,6 +1121,70 @@ mod tests {
     }
 
     use super::*;
+
+    fn loop_slot(pass: u32) -> LoopLinks {
+        let ctrl = |base: u32| if pass == 0 { [NONE; LOOP_CTRLS] } else { [base, base + 1, base + 2, base + 3] };
+        let mut blocks = [NONE; MIX_MAX];
+        blocks[..2].copy_from_slice(&[STATE_EMBD, 5]);
+        let mut bank = [NONE; MIX_MAX];
+        if pass > 0 {
+            bank[..2].copy_from_slice(&[11, 17]);
+        }
+        LoopLinks {
+            phys: 7,
+            pass,
+            prev: if pass == 0 { 6 } else { 24 },
+            block_start: 0,
+            attn_query: 40,
+            n_attn_query: 1,
+            ffn_query: 41,
+            n_blocks: 2,
+            blocks,
+            msg_query: if pass == 0 { NONE } else { 42 },
+            n_bank: if pass == 0 { 0 } else { 2 },
+            bank,
+            ctrl_down: ctrl(100),
+            ctrl_gain: ctrl(200),
+            ctrl_forget: ctrl(300),
+            embd_norm: 43,
+            out_query: NONE,
+            attn_conv: 44,
+            ffn_conv: 45,
+        }
+    }
+
+    #[test]
+    fn a_loop_slot_round_trips_around_a_gated_moe_layer() {
+        let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 8f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
+        let inner = LayerLinks { layer: 25, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None };
+        for pass in [0, 1] {
+            let l = Chain::Layer(LayerLinks { looped: Some(loop_slot(pass)), ..inner });
+            let b = chain_bytes(&l);
+            assert_eq!(b[0], TAG_LOOP);
+            assert_eq!(&b[1 + 4 * LOOP_FIELDS..], &chain_bytes(&Chain::Layer(inner))[..]);
+            assert_eq!(parse_chain(&b), Some((l, b.len())));
+        }
+        assert_eq!(loop_slot(0).ffn_blocks(), vec![STATE_EMBD, 5]);
+        assert_eq!(LoopLinks { block_start: 1, ..loop_slot(0) }.ffn_blocks(), vec![STATE_EMBD, 5, 6]);
+    }
+
+    #[test]
+    fn inconsistent_loop_slots_are_rejected() {
+        let ok = loop_slot(1).fields();
+        assert!(LoopLinks::from_fields(ok).is_some());
+        let bad = |f: &dyn Fn(&mut LoopLinks)| {
+            let mut l = loop_slot(1);
+            f(&mut l);
+            LoopLinks::from_fields(l.fields()).is_none()
+        };
+        assert!(bad(&|l| l.block_start = 2));
+        assert!(bad(&|l| l.n_attn_query = 2));
+        assert!(bad(&|l| l.n_blocks = MIX_MAX as u32));
+        assert!(bad(&|l| l.blocks[3] = 9));
+        assert!(bad(&|l| l.msg_query = NONE));
+        assert!(bad(&|l| l.ctrl_gain[2] = NONE));
+        assert!(bad(&|l| l.pass = 0));
+    }
 
     /// A built manifest with attention descriptors, at `KERYX_ATTN_MANIFEST` (skipped when unset):
     /// attention and recurrent slots follow the layer order and the root matches `KERYX_ATTN_MANIFEST_ROOT`.
@@ -919,15 +1226,15 @@ mod tests {
     #[test]
     fn chain_extensions_round_trip() {
         let p = Chain::Product(ProductLink { layer: 3, link: LINK_FFN_IN, norm: 17, src: NONE });
-        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None });
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
         let moe = MoeLinks { down_exps: 12, router: 30, probs_bias: 31, w_scale: 2.446f32.to_bits(), ffn_norm: 29, gate_exps: 13, shexp_gate: NONE, gating: 0 };
-        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None });
+        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
         let attn = AttnLinks {
             q: 1, k: 2, v: 3, q_norm: NONE, k_norm: NONE, n_head: 32, n_head_kv: 2, head_dim: 128, rope_kind: 0, n_rot: 128,
             rope_base: 10_000f32.to_bits(), kq_scale: (1.0f32 / 128f32.sqrt()).to_bits(), swa_window: 0, softcap: 0, rope_freqs: NONE, v_norm: 0, gated: 0, slot: 0, mla_rank: 0, absorb: NONE, out: NONE,
         };
-        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None });
-        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None });
+        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
         assert_eq!(chain_bytes(&l).len(), 25);
         assert_eq!(chain_bytes(&lm).len(), 49);
         assert_eq!(chain_bytes(&la).len(), 25 + 84);
@@ -936,8 +1243,8 @@ mod tests {
             kind: RECUR_KDA, slot: 2, n_v_heads: 32, n_k_heads: 32, head_dim: 128, q: 40, k: 41, v: 42, conv_q: 300, conv_k: 301,
             conv_v: 302, beta: 43, decay: 44, dt: 303, a: 304, norm: 305, gate: 45, interval: 48, conv_len: 4,
         };
-        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None });
-        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None });
+        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
         assert_eq!(chain_bytes(&lr).len(), 25 + 76);
         assert_eq!(chain_bytes(&lmr).len(), 49 + 76);
         let gated = MoeLinks { probs_bias: NONE, w_scale: 1f32.to_bits(), shexp_gate: 44, ..moe };

@@ -154,6 +154,8 @@ pub struct AttnDraw {
     /// selection is known.
     pub dsa: Option<(DsaLinks, u32)>,
     pub keep: Option<Vec<bool>>,
+    /// Relative-position attention of the layer.
+    pub rel: Option<keryx_verifiable_inference::manifest::RelLinks>,
 }
 
 /// The attention point of `seed`, drawn as the node draws it.
@@ -181,7 +183,7 @@ pub fn draw_attn(m: &TierManifest, rec: &TraceRecord, seed: &Hash) -> Option<Att
     let tree = BlockTree::new(start, t + 1, c, b)?;
     let proj = if mla && a.out != manifest::NONE { a.out } else { ll.proj };
     let dsa = ll.dsa.map(|x| (x, chain::sel_leaf(m.n_products as u64, ctx.n_layers as u64, chain::n_router(&ctx), x.sel as u64) as u32));
-    Some(AttnDraw { layer, slot, t, head, qh, start, tree, dv, anchor_draw: d[3], links: a, proj, dsa, keep: None })
+    Some(AttnDraw { layer, slot, t, head, qh, start, tree, dv, anchor_draw: d[3], links: a, proj, dsa, keep: None, rel: ll.rel })
 }
 
 /// The attention point of `seed` with the selection its layer attends, read from `sel` (the
@@ -244,6 +246,23 @@ impl AttnDraw {
         }
         if let Some((_, leaf)) = self.dsa {
             out.push((t, leaf));
+        }
+        if let Some(r) = &self.rel {
+            out.extend([(t, 2 * r.rel + 1), (t, 2 * r.sink + 1)]);
+            if path.is_empty() {
+                out.push((t, 2 * r.gate + 1));
+            }
+            if self.leaf(path) {
+                let ps = self.anchor(path)?;
+                for q in ps.saturating_sub(manifest::CONV_LEN as u64 - 1)..ps {
+                    out.extend([(q as u32, 2 * a.k + 1), (q as u32, 2 * a.v + 1)]);
+                }
+                for dy in [r.k_dyn, r.v_dyn] {
+                    if dy != manifest::NONE {
+                        out.push((ps as u32, 2 * dy + 1));
+                    }
+                }
+            }
         }
         if self.leaf(path) {
             let ps = self.anchor(path)? as u32;
@@ -309,7 +328,7 @@ impl AttnDraw {
             ..Default::default()
         };
         if path.is_empty() {
-            AttnOpening { q_entry: op.q_entry.clone(), o_entry: op.o_entry.clone(), pos_path: op.pos_path.clone(), q: op.q.clone(), out: op.out.clone(), lse: op.lse.clone(), ..base }
+            AttnOpening { q_entry: op.q_entry.clone(), o_entry: op.o_entry.clone(), pos_path: op.pos_path.clone(), q: op.q.clone(), out: op.out.clone(), lse: op.lse.clone(), rel: op.rel.clone(), ..base }
         } else {
             base
         }
@@ -450,7 +469,60 @@ pub fn attn_opening(
             }
             None => None,
         },
+        rel: match d.rel {
+            Some(r) => Some(Box::new(rel_opening(m, rec, index, d, caps, &r, path, ps)?)),
+            None => None,
+        },
     })
+}
+
+/// The relative-attention fields of the phase of `path` (see `RelOpening`).
+#[allow(clippy::too_many_arguments)]
+fn rel_opening(
+    m: &TierManifest,
+    rec: &TraceRecord,
+    index: &WeightIndex,
+    d: &AttnDraw,
+    caps: &Captures,
+    r: &keryx_verifiable_inference::manifest::RelLinks,
+    path: &[u64],
+    ps: Option<u64>,
+) -> Result<keryx_verifiable_inference::opening::RelOpening, String> {
+    use keryx_verifiable_inference::opening::RelOpening;
+    let a = &d.links;
+    let (t, hd, nr, cl) = (d.t, a.head_dim as u64, r.n_rel as u64, manifest::CONV_LEN as u64);
+    let cap = |pos: u64, leaf: u32| caps.get(&(pos as u32, leaf)).ok_or(format!("no capture of leaf {leaf} at {pos}"));
+    let mut o = RelOpening {
+        rel_y: value_chunks(rec, t, 2 * r.rel + 1, cap(t, 2 * r.rel + 1)?, d.qh * nr, nr).ok_or("relative chunks")?,
+        sink_y: value_chunks(rec, t, 2 * r.sink + 1, cap(t, 2 * r.sink + 1)?, d.qh, 1).ok_or("sink chunks")?,
+        ..Default::default()
+    };
+    if path.is_empty() {
+        o.gate_y = value_chunks(rec, t, 2 * r.gate + 1, cap(t, 2 * r.gate + 1)?, d.qh * hd, hd).ok_or("gate chunks")?;
+    }
+    let Some(ps) = ps else { return Ok(o) };
+    o.q_clip = bytes_range(m, index, r.q_clip as u64, 4 * d.qh * hd, 4 * hd).ok_or("query clip")?;
+    o.rel_clip = bytes_range(m, index, r.rel_clip as u64, 4 * d.qh * nr, 4 * nr).ok_or("relative clip")?;
+    let (p0, p1) = d.node(path).ok_or("no node")?;
+    let (dlo, dhi, extent) = (t + 1 - p1, t - p0, r.extent as u64);
+    if dlo < extent {
+        let hi = dhi.min(extent - 1);
+        o.bias = bytes_range(m, index, r.rel_bias as u64, 4 * nr * dlo, 4 * nr * (hi + 1 - dlo)).ok_or("bias columns")?;
+    }
+    for q in ps.saturating_sub(cl - 1)..ps {
+        o.tap_paths.push(rec.pos_path(q));
+        o.k_taps.push(value_chunks(rec, q, 2 * a.k + 1, cap(q, 2 * a.k + 1)?, d.head * hd, hd).ok_or("key taps")?);
+        o.v_taps.push(value_chunks(rec, q, 2 * a.v + 1, cap(q, 2 * a.v + 1)?, d.head * hd, hd).ok_or("value taps")?);
+    }
+    if r.k_dyn != manifest::NONE {
+        o.k_dyn = value_chunks(rec, ps, 2 * r.k_dyn + 1, cap(ps, 2 * r.k_dyn + 1)?, d.head * cl, cl).ok_or("key dynamic taps")?;
+    }
+    if r.v_dyn != manifest::NONE {
+        o.v_dyn = value_chunks(rec, ps, 2 * r.v_dyn + 1, cap(ps, 2 * r.v_dyn + 1)?, d.head * cl, cl).ok_or("value dynamic taps")?;
+    }
+    o.k_conv = bytes_range(m, index, r.k_conv as u64, 4 * cl * d.head * hd, 4 * cl * hd).ok_or("key convolution")?;
+    o.v_conv = bytes_range(m, index, r.v_conv as u64, 4 * cl * d.head * hd, 4 * cl * hd).ok_or("value convolution")?;
+    Ok(o)
 }
 
 /// What the selection point of a seed opens: the sparse attention layer, and the position when

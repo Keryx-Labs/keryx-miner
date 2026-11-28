@@ -387,7 +387,15 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
             "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>{}<｜Assistant｜></think>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-31b" => format!(
+        // Inkling 2: the effort message follows the system turns; the answer is forced to open as
+        // text, which skips the thinking block (the effort alone only shortens it).
+        "inkling-2-mini" => format!(
+            "<|message_system|><|content_text|>{}<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+             <|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>",
+            SYSTEM_PROMPT_NEXT, prompt
+        ),
+        "gemma-4-12b-abliterated" | "gemma-4-31b" | "gemma-4-26b-a4b" => format!(
             "<|turn>system\n{}<turn|>\n\
              <|turn>user\n{}<turn|>\n\
              <|turn>model\n<|channel>thought\n<channel|>",
@@ -430,7 +438,15 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
             "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>Request id:".to_string(),
             format!("\n{}<|user|>{}<|assistant|><think></think>", SYSTEM_PROMPT_NEXT, prompt),
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-31b" => (
+        "inkling-2-mini" => (
+            "<|message_system|><|content_text|>Request id:".to_string(),
+            format!(
+                "\n{}<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+                 <|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>",
+                SYSTEM_PROMPT_NEXT, prompt
+            ),
+        ),
+        "gemma-4-12b-abliterated" | "gemma-4-31b" | "gemma-4-26b-a4b" => (
             "<|turn>system\nRequest id:".to_string(),
             format!(
                 "\n{}<turn|>\n\

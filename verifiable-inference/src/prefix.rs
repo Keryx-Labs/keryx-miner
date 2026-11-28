@@ -30,6 +30,9 @@ pub struct PrefixCtx {
     pub eps: f64,
     /// Factor applied to the embedding before the norm.
     pub embd_scale: f64,
+    /// Norm-role entry of a norm applied to the whole embedding before the layer-0 input norm;
+    /// `NONE` = none.
+    pub pre_norm: u32,
 }
 
 /// Whether a prompt of `n_prompt` positions holds the whole prefix.
@@ -123,6 +126,17 @@ pub(crate) fn verify_prefix_point_at(
         manifest::NONE => None,
         i => Some(open_entry(tier, &p.norm.0, i as u64)?),
     };
+    let pre = match ctx.pre_norm {
+        manifest::NONE if p.pre_norm == Default::default() => None,
+        manifest::NONE => return Err(Fail::Shape),
+        i => {
+            let e = open_entry(tier, &p.pre_norm.0, i as u64)?;
+            if e.role != manifest::ROLE_NORM || e.wtype != 0 || e.k != embd.k || e.m != 1 || ctx.embd_scale != 1.0 {
+                return Err(Fail::Manifest);
+            }
+            Some(open_bytes(tier, &e, &p.pre_norm.1, 0, 4 * e.k)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>())
+        }
+    };
     match &norm {
         Some(n) if n.role != manifest::ROLE_NORM || n.wtype != 0 || n.k != first.k || n.n_exp != 1 || embd.k != first.k => return Err(Fail::Manifest),
         None if !first.k.is_multiple_of(embd.k) => return Err(Fail::Manifest),
@@ -149,6 +163,11 @@ pub(crate) fn verify_prefix_point_at(
     let k = first.k as usize;
     let row = open_row(tier, &embd, &p.embd.1, tok as u64)?;
     let one = quant::dequant_row(embd.wtype, &row, embd.k as usize).ok_or(Fail::Unsupported)?;
+    // the pre-norm turns the embedding into the layer-0 input before its own norm
+    let one: Vec<f32> = match &pre {
+        Some(w) => crate::chain::rms_norm(&one, w, ctx.eps).iter().map(|&v| v as f32).collect(),
+        None => one,
+    };
     let e: Vec<f32> = one.iter().copied().cycle().take(k).collect();
     let (b0, nb) = if fragment {
         crate::chain::norm_fragment(crate::chain::link_block(seed, PREFIX_POINT, &p.x, layout, k as u64).ok_or(Fail::Shape)?, k as u64)
@@ -194,7 +213,7 @@ mod tests {
         for (b, id) in table.iter_mut().enumerate() {
             *id = 1000 + b as u32;
         }
-        let ctx = PrefixCtx { table, offset: 6, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0 };
+        let ctx = PrefixCtx { table, offset: 6, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0, pre_norm: crate::manifest::NONE };
         let mut txid = [0u8; 32];
         txid[3] = 0x41;
         assert_eq!(expected_token(&ctx, &txid, 9), Some(1000 + 0x41));

@@ -1,0 +1,216 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 87cea516f..140f8672e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3509,6 +3509,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++                ggml_cuda_q8c_set_node(node);
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                 ggml_cuda_q8c_node(node, cuda_ctx->stream());
+                 ggml_cuda_q8s_node(node, cuda_ctx->stream());
+diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
+index 1b97f725b..120ba42de 100644
+--- a/ggml/src/ggml-cuda/q8canon.cu
++++ b/ggml/src/ggml-cuda/q8canon.cu
+@@ -15,6 +15,10 @@
+ #define Q8C_MMQ_BLOCK    144
+ #define Q8C_MAX_CHUNKS   1024
+ #define Q8C_STAGE_BYTES  (64ull << 20)
++// u32 fields of a loop descriptor (verifiable-inference LOOP_FIELDS)
++#define Q8C_LOOP_FIELDS  38
++// u32 fields of a relative-attention descriptor (verifiable-inference REL_FIELDS)
++#define Q8C_REL_FIELDS   16
+ #define Q8C_MAX_SCHUNKS  262144
+ #define Q8C_CAP_BYTES    (1u << 22)
+ #define Q8C_MAX_DEVICES  16
+@@ -394,7 +398,20 @@ struct q8c_graph {
+ 
+ struct q8c_dev {
+     bool on = false;
++    // first rank and number of products of each weight: a looped weight has one product per use
+     std::unordered_map<std::string, int> rank;
++    std::unordered_map<std::string, int> uses;
++    // uses of each weight so far in the graph, and the rank of the product the current node computes
++    std::unordered_map<std::string, int> occ;
++    const ggml_tensor * node_cur  = nullptr;
++    int                 node_rank = -1;
++    // rank of each product node of the graph, for the nodes that finish its output
++    std::unordered_map<const ggml_tensor *, int> mm_rank;
++    // the fused gate/up expert product whose SITU chain ends at the next ffn_moe_situ node
++    int                 situ_rank = -1;
++    const ggml_tensor * situ_ids  = nullptr;
++    // layers are execution slots of a looped block-residual model
++    bool loop = false;
+     std::vector<q8c_product> prod;
+     uint32_t n_products = 0;
+     uint32_t n_layers   = 0;
+@@ -476,6 +493,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     std::vector<uint32_t> cand_top;
+     uint32_t n_engram = 0, comp_sel = 0;
+     bool comp_any = false;
++    bool loop = false;
+     bool hc = false;
+     size_t o = 16;
+     for (uint32_t i = 0; i < n_entries; ++i) {
+@@ -495,7 +513,8 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+         memcpy(&n_exp, &r[20], 4);
+         if (i < n_products) {
+             const int layout = role == 7 ? Q8C_HEADS : n_exp > 1 ? Q8C_EXPERTS : Q8C_DENSE;
+-            s.rank[name] = (int) i;
++            s.rank.emplace(name, (int) i);
++            s.uses[name]++;
+             s.prod.push_back({ form, bias == Q8C_NONE ? -1 : (int) bias, role == 2, layout });
+         }
+         o += 2 + nl + 55;
+@@ -503,10 +522,18 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+             if (o >= len) {
+                 return false;
+             }
+-            // gating, n-gram, hyper-connection, compressed and sparse attention envelopes precede the layer they wrap
++            // loop, gating, n-gram, hyper-connection, compressed and sparse attention envelopes precede the layer they wrap
+             int sel = -1, cand = -1, engram = -1;
+             uint32_t top = 0, cand_n = 0;
+             bool comp = false;
++            if (o + 1 + 4*Q8C_LOOP_FIELDS <= len && b[o] == 20) {
++                o += 1 + 4*Q8C_LOOP_FIELDS;
++                loop = true;
++            }
++            // relative-position attention descriptor
++            if (o + 1 + 4*Q8C_REL_FIELDS <= len && b[o] == 21) {
++                o += 1 + 4*Q8C_REL_FIELDS;
++            }
+             if (o + 5 <= len && b[o] == 19) {
+                 o += 5;
+             }
+@@ -611,6 +638,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     s.n_layers   = n_layers;
+     s.n_router   = moe ? n_layers : 0;
+     s.ple        = ple;
++    s.loop       = loop;
+     if (comp_any) {
+         if (n_sel != 0) {
+             return false;
+@@ -625,7 +653,8 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     s.engram_of_layer = engram_of_layer;
+     s.n_engram   = n_engram;
+     s.hc         = hc;
+-    s.nl = 2*n_products + (ple ? 3 : 2)*n_layers + s.n_router + (ple ? 2 : 0) + n_sel + n_engram + 1;
++    // a looped model also commits the MoE output of each slot, after the n-gram leaves
++    s.nl = 2*n_products + (ple ? 3 : 2)*n_layers + s.n_router + (ple ? 2 : 0) + n_sel + n_engram + (loop ? n_layers : 0) + 1;
+     return true;
+ }
+ 
+@@ -735,6 +764,9 @@ int ggml_cuda_q8c_rank(const char * name) {
+     if (!s || !s->on) {
+         return -1;
+     }
++    if (s->node_cur && s->node_cur->src[0] && strcmp(s->node_cur->src[0]->name, name) == 0) {
++        return s->node_rank;
++    }
+     auto it = s->rank.find(name);
+     return it == s->rank.end() ? -1 : it->second;
+ }
+@@ -769,6 +801,12 @@ void ggml_cuda_q8c_begin(const void * graph_key) {
+     if (!s || !s->on) {
+         return;
+     }
++    s->occ.clear();
++    s->mm_rank.clear();
++    s->node_cur  = nullptr;
++    s->node_rank = -1;
++    s->situ_rank = -1;
++    s->situ_ids  = nullptr;
+     q8c_graph & g = s->graphs[graph_key];
+     g.ents.clear();
+     g.nchunks  = 0;
+@@ -888,15 +926,44 @@ static int q8c_resid_leaf(const q8c_dev & s, const char * name) {
+     if (s.ple && is("pe_in")) {
+         return base + 1;
+     }
+-    if (is("attn_residual") || is("ffn_inp") || is("attn_out")) {
++    // a block-residual layer also names its attention output, before the residual addition
++    if (is("ffn_inp") || (!s.loop && (is("attn_residual") || is("attn_out")))) {
+         return base;
+     }
++    if (s.loop && is("ffn_moe_out")) {
++        return after + (int) (s.n_router + s.n_sel + s.n_engram + il);
++    }
+     if (s.n_router > 0 && is("ffn_moe_logits")) {
+         return after + (int) il;
+     }
+     return -1;
+ }
+ 
++void ggml_cuda_q8c_set_node(const ggml_tensor * node) {
++    q8c_dev * s = q8c_current();
++    if (!s || !s->on) {
++        return;
++    }
++    s->node_cur  = node;
++    s->node_rank = -1;
++    if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) || !node->src[0]) {
++        return;
++    }
++    const std::string name = node->src[0]->name;
++    auto it = s->rank.find(name);
++    if (it == s->rank.end()) {
++        return;
++    }
++    const int k = s->occ[name]++;
++    s->node_rank = k < s->uses[name] ? it->second + k : -1;
++    s->mm_rank[node] = s->node_rank;
++    const size_t l = name.size();
++    if (s->loop && node->op == GGML_OP_MUL_MAT_ID && l > 24 && name.compare(l - 24, 24, ".ffn_gate_up_exps.weight") == 0) {
++        s->situ_rank = s->node_rank;
++        s->situ_ids  = node->src[2];
++    }
++}
++
+ bool ggml_cuda_q8c_is_resid(const ggml_tensor * node) {
+     const q8c_dev * s = q8c_current();
+     return s && s->on && q8c_resid_leaf(*s, node->name) >= 0;
+@@ -1040,11 +1107,29 @@ void ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream) {
+         || node->type != GGML_TYPE_F32) {
+         return;
+     }
++    q8c_dev * s = q8c_current();
++    if (s && s->loop && s->situ_rank >= 0 && s->situ_ids && strncmp(node->name, "ffn_moe_situ-", 13) == 0 && node->ne[3] == 1) {
++        // the SITU output of the fused gate/up experts is that product's committed output
++        const int r = s->situ_rank;
++        const ggml_tensor * ids = s->situ_ids;
++        const int64_t n_used = node->ne[1], n_leaves = node->ne[2];
++        ggml_cuda_q8c_gather_rows(node->data, Q8C_ROWS, n_leaves, node->ne[0]*sizeof(float), 0, n_used, n_used, 1,
++                                  ids->data, n_used*sizeof(int32_t), ids->nb[1], 2*r + 1,
++                                  -1, ggml_cuda_q8c_row_shift(r, n_leaves), stream);
++        s->situ_rank = -1;
++        s->situ_ids  = nullptr;
++        return;
++    }
+     const ggml_tensor * mm = node->src[0];
+     if (!mm || (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) || !mm->src[0]) {
+         return;
+     }
+-    const int r = ggml_cuda_q8c_rank(mm->src[0]->name);
++    int r = -1;
++    if (s && s->mm_rank.count(mm) > 0) {
++        r = s->mm_rank.at(mm);
++    } else {
++        r = ggml_cuda_q8c_rank(mm->src[0]->name);
++    }
+     if (r < 0) {
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/q8canon.cuh b/ggml/src/ggml-cuda/q8canon.cuh
+index 1b48e129a..50f57d53b 100644
+--- a/ggml/src/ggml-cuda/q8canon.cuh
++++ b/ggml/src/ggml-cuda/q8canon.cuh
+@@ -38,6 +38,7 @@ void   ggml_cuda_q8c_gather_rows(const void * base, int kind, int64_t n_leaves,
+ void   ggml_cuda_q8c_out(const void * data, int64_t nrows, int64_t row_bytes, int leaf, int row_shift, bool stage,
+                          cudaStream_t stream);
+ void   ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream);
++void   ggml_cuda_q8c_set_node(const ggml_tensor * node);
+ bool   ggml_cuda_q8c_is_resid(const ggml_tensor * node);
+ bool   ggml_cuda_q8c_resid(const ggml_tensor * node, cudaStream_t stream);
+ void   ggml_cuda_q8c_commit(const void * graph_key, cudaStream_t stream);

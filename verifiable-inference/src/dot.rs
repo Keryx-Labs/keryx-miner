@@ -51,10 +51,19 @@ pub fn canonical_dot(wtype: u32, row: &[u8], k: usize, x_leaf: &[u8], layout: u8
     if layout == q8::MMVQ
         && let Some((dw, off)) = quant::offset_block_scales(wtype, row, k)
     {
-        let s = s?;
+        let s = s.as_ref()?;
         for b in 0..k / 32 {
             let sq: f64 = x[32 * b..32 * b + 32].iter().map(|&v| v as f64).sum();
             y_hat += off * dw[b] as f64 * (sq - s[b] as f64);
+        }
+    }
+    if (layout == q8::MMVQ || layout == q8::MMQ_DS4)
+        && let Some(mw) = quant::min_block_offsets(wtype, row, k)
+    {
+        let s = s.as_ref()?;
+        for b in 0..k / 32 {
+            let sq: f64 = x[32 * b..32 * b + 32].iter().map(|&v| v as f64).sum();
+            y_hat += mw[b] as f64 * (s[b] as f64 - sq);
         }
     }
     Some(Recomputed { y_hat, scale })
