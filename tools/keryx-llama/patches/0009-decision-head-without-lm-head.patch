@@ -1,5 +1,5 @@
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 5b05fc63f..9f826fa0e 100644
+index 542e150cb..3242a8e62 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -231,6 +231,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :

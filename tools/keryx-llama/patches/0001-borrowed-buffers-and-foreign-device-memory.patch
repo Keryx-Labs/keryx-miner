@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index afb86338a..2fc0a2a81 100644
+index 58e771d42..bf95a453d 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -56,6 +56,8 @@ extern "C" {
@@ -25,10 +25,10 @@ index 1cd81eeae..a241915dc 100644
  // conduct allreduce operation between devices
  GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 8e175649b..f069ffa76 100644
+index 9a12391bb..132cd3a74 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -264,6 +264,15 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
+@@ -265,6 +265,15 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
      delete buffer;
  }
  
@@ -45,10 +45,10 @@ index 8e175649b..f069ffa76 100644
      GGML_ASSERT(buffer);
      return buffer->size;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 3e1f167e9..d9dcc78fe 100644
+index 8bae60133..2c61dad41 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1331,6 +1331,24 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -1335,6 +1335,24 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .is_host             = */ NULL,
  };
  

@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
-index 7139b3c0b..44ef3df93 100644
+index 7139b3c0b..7c258e4a1 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
 @@ -400,6 +400,14 @@ struct q8c_dev {
@@ -255,10 +255,10 @@ index 7139b3c0b..44ef3df93 100644
      }
      const ggml_tensor * mm = node->src[0];
 diff --git a/src/models/glm5-next.cpp b/src/models/glm5-next.cpp
-index d7a163cb4..ef420ae37 100644
+index a02cdd5a9..9b085c895 100644
 --- a/src/models/glm5-next.cpp
 +++ b/src/models/glm5-next.cpp
-@@ -993,6 +993,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
+@@ -999,6 +999,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
  
          const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
          ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED

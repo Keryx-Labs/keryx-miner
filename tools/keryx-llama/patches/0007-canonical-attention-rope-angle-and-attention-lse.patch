@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index fc0cc7403..4fe3f7658 100644
+index c9f212fbe..b7a3d7770 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -6,6 +6,28 @@
+@@ -8,6 +8,28 @@
  
  #include <cstdint>
  
@@ -31,7 +31,7 @@ index fc0cc7403..4fe3f7658 100644
  #define FATTN_KQ_STRIDE       256
  #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
  #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
-@@ -1286,6 +1308,11 @@ void launch_fattn(
+@@ -1578,6 +1600,11 @@ void launch_fattn(
          }
      }
  
@@ -43,7 +43,7 @@ index fc0cc7403..4fe3f7658 100644
      float scale         = 1.0f;
      float max_bias      = 0.0f;
      float logit_softcap = 0.0f;
-@@ -1373,5 +1400,9 @@ void launch_fattn(
+@@ -1674,5 +1701,9 @@ void launch_fattn(
          ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
              dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
      }
@@ -54,7 +54,7 @@ index fc0cc7403..4fe3f7658 100644
      CUDA_CHECK(cudaGetLastError());
  }
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 177b2f065..ed2506e25 100644
+index 2b962552b..2173103a5 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -1,6 +1,10 @@
@@ -78,7 +78,7 @@ index 177b2f065..ed2506e25 100644
      return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
  }
  
-@@ -1129,7 +1130,7 @@ static __global__ void flash_attn_tile(
+@@ -1045,7 +1046,7 @@ static __global__ void flash_attn_tile(
          }
  #endif // FAST_FP16_AVAILABLE
  
@@ -87,14 +87,14 @@ index 177b2f065..ed2506e25 100644
              dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
          }
      }
-@@ -1356,3 +1357,5 @@ extern DECL_FATTN_TILE_CASE(256, 256);
- extern DECL_FATTN_TILE_CASE(320, 256);
- extern DECL_FATTN_TILE_CASE(512, 512);
- extern DECL_FATTN_TILE_CASE(576, 512);
+@@ -1288,3 +1289,5 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_F16, GGML_TYPE_F16);
 +
 +#pragma pop_macro("FAST_FP16_AVAILABLE")
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 10aa5af15..7b1d0cca5 100644
+index b1afc3387..576e13232 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -1,4 +1,5 @@
@@ -103,7 +103,7 @@ index 10aa5af15..7b1d0cca5 100644
  #include "fattn-common.cuh"
  #include "fattn-mma-f16.cuh"
  #include "fattn-tile.cuh"
-@@ -688,6 +689,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -706,6 +707,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
              BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
      }
  
@@ -267,7 +267,7 @@ index b087a8798..ca4ae29bd 100644
          return -2;
      }
 diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
-index 657b58a4d..a31e2c4eb 100644
+index 09891d01c..c3d5a1023 100644
 --- a/ggml/src/ggml-cuda/rope.cu
 +++ b/ggml/src/ggml-cuda/rope.cu
 @@ -21,11 +21,11 @@ static __device__ float rope_yarn_ramp(const float low, const float high, const
@@ -332,7 +332,7 @@ index 657b58a4d..a31e2c4eb 100644
  
      const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
  
-@@ -218,7 +218,7 @@ static __global__ void rope_multi(const T *            x,
+@@ -248,7 +248,7 @@ static __global__ void rope_multi(const T *            x,
                                    const float          ext_factor,
                                    const float          attn_factor,
                                    const rope_corr_dims corr_dims,
@@ -341,43 +341,16 @@ index 657b58a4d..a31e2c4eb 100644
                                    const float *        freq_factors,
                                    const mrope_sections sections,
                                    const bool           is_imrope,
-@@ -265,26 +265,26 @@ static __global__ void rope_multi(const T *            x,
-     const int sec_w = sections.v[1] + sections.v[0];
-     const int sector = (iw / 2) % sect_dims;
+@@ -291,7 +291,7 @@ static __global__ void rope_multi(const T *            x,
  
--    float theta_base = 0.0;
-+    double theta_base = 0.0;
-     if (is_imrope) {
-         if (sector % 3 == 1 && sector < 3 * sections.v[1]) {         // h
--            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 1] * pow(theta_scale, iw / 2.0);
-         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {  // w
--            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 2] * pow(theta_scale, iw / 2.0);
-         } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {  // t
--            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2] * pow(theta_scale, iw / 2.0);
-         } else {
--            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 3] * pow(theta_scale, iw / 2.0);
-         }
-     } else {
-         if (sector < sections.v[0]) {
--            theta_base = pos[i2] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2] * pow(theta_scale, iw / 2.0);
-         } else if (sector >= sections.v[0] && sector < sec_w) {
--            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 1] * pow(theta_scale, iw / 2.0);
-         } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
--            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 2] * pow(theta_scale, iw / 2.0);
-         } else if (sector >= sec_w + sections.v[2]) {
--            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, iw / 2.0f);
-+            theta_base = pos[i2 + ne02 * 3] * pow(theta_scale, iw / 2.0);
-         }
-     }
+     const int iw = i0 - n_offs; // relative idx
  
-@@ -321,7 +321,7 @@ static __global__ void rope_vision(const T *            x,
+-    const float theta_base = pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
++    const double theta_base = pos[rope_mrope_pos_idx(iw, i2, ne02, sections, is_imrope)] * pow(theta_scale, iw / 2.0);
+ 
+     const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+ 
+@@ -326,7 +326,7 @@ static __global__ void rope_vision(const T *            x,
                                     const float          ext_factor,
                                     const float          attn_factor,
                                     const rope_corr_dims corr_dims,
@@ -386,7 +359,7 @@ index 657b58a4d..a31e2c4eb 100644
                                     const float *        freq_factors,
                                     const mrope_sections sections) {
      const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
-@@ -344,13 +344,13 @@ static __global__ void rope_vision(const T *            x,
+@@ -349,13 +349,13 @@ static __global__ void rope_vision(const T *            x,
      const int sec_w     = sections.v[1] + sections.v[0];
      const int sector    = (i0 / 2) % sect_dims;
  
@@ -403,7 +376,7 @@ index 657b58a4d..a31e2c4eb 100644
      }
  
      const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
-@@ -398,7 +398,7 @@ static void rope_norm_cuda(const T *            x,
+@@ -403,7 +403,7 @@ static void rope_norm_cuda(const T *            x,
      const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
      const dim3 block_nums(nr, n_blocks_x, 1);
  
@@ -412,7 +385,7 @@ index 657b58a4d..a31e2c4eb 100644
  
      if (freq_factors == nullptr) {
          rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
-@@ -442,7 +442,7 @@ static void rope_neox_cuda(const T *            x,
+@@ -447,7 +447,7 @@ static void rope_neox_cuda(const T *            x,
      const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
      const dim3 block_nums(nr, n_blocks_x, 1);
  
@@ -421,7 +394,7 @@ index 657b58a4d..a31e2c4eb 100644
      const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
  
      if (freq_factors == nullptr) {
-@@ -489,7 +489,7 @@ static void rope_multi_cuda(const T *            x,
+@@ -494,7 +494,7 @@ static void rope_multi_cuda(const T *            x,
      const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
      const dim3 block_nums(nr, n_blocks_x, 1);
  
@@ -430,7 +403,7 @@ index 657b58a4d..a31e2c4eb 100644
  
      if (freq_factors == nullptr) {
          const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-@@ -534,7 +534,7 @@ static void rope_vision_cuda(const T *            x,
+@@ -539,7 +539,7 @@ static void rope_vision_cuda(const T *            x,
      // break down (head_dim, heads, seq) into (CUDA_ROPE_BLOCK_SIZE, x, heads * seq)
      // where x ~= ceil(head_dim / CUDA_ROPE_BLOCK_SIZE);
  

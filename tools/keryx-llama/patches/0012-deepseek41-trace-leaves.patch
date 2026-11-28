@@ -1,7 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
+index 7c258e4a1..1b97f725b 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
-@@ -404,6 +404,12 @@
+@@ -404,6 +404,12 @@ struct q8c_dev {
      std::vector<int>      sel_of_layer;
      std::vector<uint32_t> sel_top;
      uint32_t n_sel      = 0;
@@ -14,7 +15,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
      // Layers carry hyper-connection streams: residual rows hold every stream of a token.
      bool      hc        = false;
      uint8_t * sel_buf   = nullptr;
-@@ -466,6 +472,10 @@
+@@ -466,6 +472,10 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
      std::vector<int> sel_of_layer;
      std::vector<uint32_t> sel_top;
      uint32_t n_sel = 0;
@@ -25,7 +26,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
      bool hc = false;
      size_t o = 16;
      for (uint32_t i = 0; i < n_entries; ++i) {
-@@ -493,14 +503,51 @@
+@@ -493,14 +503,51 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
              if (o >= len) {
                  return false;
              }
@@ -82,7 +83,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
                  if (o + 1 + 4*12 > len) {
                      return false;
                  }
-@@ -518,7 +565,7 @@
+@@ -518,7 +565,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
                           tag == 5 ? 49 + 84 : tag == 6 ? 25 + 76 : tag == 7 ? 49 + 76 : tag == 9 ? 25 :
                           tag == 10 ? 53 : tag == 11 ? 53 + 84 : tag == 12 ? 53 + 76 : 0;
              const bool layer_tag = (tag >= 2 && tag <= 8) || (tag >= 10 && tag <= 12);
@@ -91,7 +92,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
                  return false;
              }
              uint8_t flags = 0;
-@@ -543,7 +590,14 @@
+@@ -543,7 +590,14 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
                  ple = ple || (flags & 8);
                  sel_of_layer.push_back(sel);
                  sel_top.push_back(top);
@@ -107,7 +108,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
                      if ((uint32_t) sel != n_sel || top == 0) {
                          return false;
                      }
-@@ -557,11 +611,21 @@
+@@ -557,11 +611,21 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
      s.n_layers   = n_layers;
      s.n_router   = moe ? n_layers : 0;
      s.ple        = ple;
@@ -130,7 +131,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
      return true;
  }
  
-@@ -816,6 +880,9 @@
+@@ -816,6 +880,9 @@ static int q8c_resid_leaf(const q8c_dev & s, const char * name) {
          if (is("hc_attn_post")) {
              return base;
          }
@@ -140,7 +141,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
          return s.n_router > 0 && is("ffn_moe_logits") ? after + (int) il : -1;
      }
      if (s.ple && is("pe_in")) {
-@@ -849,7 +916,8 @@
+@@ -849,7 +916,8 @@ bool ggml_cuda_q8c_resid(const ggml_tensor * node, cudaStream_t stream) {
      }
      int64_t nrows = ggml_nrows(node);
      int64_t row_bytes = node->ne[0]*sizeof(float);
@@ -150,7 +151,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
          nrows = node->ne[2]*node->ne[3];
          row_bytes = node->ne[0]*node->ne[1]*(int64_t) sizeof(float);
      }
-@@ -916,16 +984,19 @@
+@@ -916,16 +984,19 @@ static __global__ void q8c_sel_kernel(const int32_t * top, size_t top_nb1, int k
  // Selection leaf of an indexer top-k node named `indexer_top_k_raw-<layer>`, or -1.
  static int q8c_sel_leaf(const q8c_dev & s, const char * name, uint32_t * n_slots) {
      static const char key[] = "indexer_top_k_raw-";
@@ -176,6 +177,7 @@ diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
  
  static bool q8c_sel(const ggml_tensor * node, cudaStream_t stream) {
 diff --git a/ggml/src/ggml-cuda/q8seq.cu b/ggml/src/ggml-cuda/q8seq.cu
+index ca4ae29bd..f4bd90702 100644
 --- a/ggml/src/ggml-cuda/q8seq.cu
 +++ b/ggml/src/ggml-cuda/q8seq.cu
 @@ -162,10 +162,14 @@ static __device__ void qs_push(qs_stream & st, uint32_t cv[8], qs_cap * caps, ui
@@ -423,7 +425,7 @@ index 9c0a9b22d..ea41da524 100644
      LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
  
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index e481cbd1d..55ea5f9aa 100644
+index 9cc21d429..ae353621a 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
 @@ -449,7 +449,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
