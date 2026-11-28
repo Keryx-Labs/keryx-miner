@@ -3,7 +3,7 @@
 use crate::llama_engine::SeqCapture;
 use crate::pom::WeightIndex;
 use crate::trace::{bytes_range, leaf_bytes, leaf_chunk, Captures, SeqTrace, TierManifest, TraceRecord};
-use keryx_verifiable_inference::attn_blocks::{block_params, partial_len, partial_opening, BlockTree, PrunedTree};
+use keryx_verifiable_inference::attn_blocks::{partial_len, partial_opening, BlockTree, PrunedTree};
 use keryx_verifiable_inference::chain::{self, ATTN_POINT};
 use keryx_verifiable_inference::draw;
 use keryx_verifiable_inference::manifest::{self, AttnLinks, Chain, DsaLinks, LayerLinks, RecurLinks};
@@ -179,7 +179,7 @@ pub fn draw_attn(m: &TierManifest, rec: &TraceRecord, seed: &Hash) -> Option<Att
     let start = if !mla && a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
     let row = a.head_dim as usize / 32 * 34;
     let (row, dv) = if mla { (row, a.mla_rank as usize) } else { (2 * row, a.head_dim as usize) };
-    let (c, b) = block_params(row, partial_len(dv))?;
+    let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some())?;
     let tree = BlockTree::new(start, t + 1, c, b)?;
     let proj = if mla && a.out != manifest::NONE { a.out } else { ll.proj };
     let dsa = ll.dsa.map(|x| (x, chain::sel_leaf(m.n_products as u64, ctx.n_layers as u64, chain::n_router(&ctx), x.sel as u64) as u32));
@@ -328,7 +328,9 @@ impl AttnDraw {
             ..Default::default()
         };
         if path.is_empty() {
-            AttnOpening { q_entry: op.q_entry.clone(), o_entry: op.o_entry.clone(), pos_path: op.pos_path.clone(), q: op.q.clone(), out: op.out.clone(), lse: op.lse.clone(), rel: op.rel.clone(), ..base }
+            // the root of a relative layer checks its gate, not the clips and bias it was built from
+            let rel = op.rel.as_ref().map(|r| Box::new(keryx_verifiable_inference::opening::RelOpening { q_clip: Default::default(), rel_clip: Default::default(), bias: Default::default(), ..(**r).clone() }));
+            AttnOpening { q_entry: op.q_entry.clone(), o_entry: op.o_entry.clone(), pos_path: op.pos_path.clone(), q: op.q.clone(), out: op.out.clone(), lse: op.lse.clone(), rel, ..base }
         } else {
             base
         }
@@ -500,7 +502,7 @@ fn rel_opening(
     if path.is_empty() {
         o.gate_y = value_chunks(rec, t, 2 * r.gate + 1, cap(t, 2 * r.gate + 1)?, d.qh * hd, hd).ok_or("gate chunks")?;
     }
-    let Some(ps) = ps else { return Ok(o) };
+    // the clips and bias columns of the node also give the partials of an inner node's children
     o.q_clip = bytes_range(m, index, r.q_clip as u64, 4 * d.qh * hd, 4 * hd).ok_or("query clip")?;
     o.rel_clip = bytes_range(m, index, r.rel_clip as u64, 4 * d.qh * nr, 4 * nr).ok_or("relative clip")?;
     let (p0, p1) = d.node(path).ok_or("no node")?;
@@ -509,6 +511,7 @@ fn rel_opening(
         let hi = dhi.min(extent - 1);
         o.bias = bytes_range(m, index, r.rel_bias as u64, 4 * nr * dlo, 4 * nr * (hi + 1 - dlo)).ok_or("bias columns")?;
     }
+    let Some(ps) = ps else { return Ok(o) };
     for q in ps.saturating_sub(cl - 1)..ps {
         o.tap_paths.push(rec.pos_path(q));
         o.k_taps.push(value_chunks(rec, q, 2 * a.k + 1, cap(q, 2 * a.k + 1)?, d.head * hd, hd).ok_or("key taps")?);
@@ -818,15 +821,15 @@ mod tests {
 
     #[test]
     fn every_attention_layer_of_every_tier_opens_in_at_most_three_phases() {
-        for tier in 0..5u8 {
-            let m = TierManifest::for_attn(tier).unwrap();
+        for tier in 0..crate::trace::SLOTS as u8 {
+            let Some(m) = TierManifest::for_attn(tier) else { continue };
             let ctx = m.chain.unwrap();
             let mut shapes = std::collections::BTreeSet::new();
             for l in 0..ctx.n_layers as u64 {
-                let Some(a) = layer_links(&m, l).and_then(|ll| ll.attn) else { continue };
+                let Some((a, rel)) = layer_links(&m, l).and_then(|ll| Some((ll.attn?, ll.rel.is_some()))) else { continue };
                 let row = a.head_dim as usize / 32 * 34;
                 let (row, dv) = if a.mla_rank > 0 { (row, a.mla_rank as usize) } else { (2 * row, a.head_dim as usize) };
-                let (c, b) = block_params(row, partial_len(dv)).unwrap_or_else(|| panic!("tier {tier} layer {l}: no block parameters"));
+                let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params(row, partial_len(dv), rel).unwrap_or_else(|| panic!("tier {tier} layer {l}: no block parameters"));
                 let start = 32_768u64.saturating_sub(if a.swa_window > 0 { a.swa_window as u64 } else { 32_768 });
                 let depth = BlockTree::new(start, 32_768, c, b).unwrap().depth();
                 assert!(depth <= 2, "tier {tier} layer {l}: depth {depth}");

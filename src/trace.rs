@@ -8,7 +8,7 @@ use keryx_verifiable_inference::manifest::{self, Chain, Entry};
 use borsh::{BorshDeserialize, BorshSerialize};
 use keryx_verifiable_inference::merkle::{b3_chunk_cv, b3_path, b3_root, rt_range_proof, Hash, B3_CHUNK};
 use keryx_verifiable_inference::opening::{
-    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, HcAdd, HcMoe, HcSource, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening,
+    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, HcAdd, HcMoe, HcSource, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening, SplitMoe, SplitOut,
     Point, PrefixPoint, ResidAdd, ResidOpening, ResidPoint, ResidSrc,
 };
 use keryx_verifiable_inference::prefix::{self, PrefixCtx};
@@ -27,7 +27,7 @@ pub const STAGE_1A: u8 = 1;
 pub const POINTS: u32 = draw::POINTS;
 
 /// Trace slots: the H14 tiers in tier order, then the traced H18 tiers.
-const SLOTS: usize = 12;
+pub(crate) const SLOTS: usize = 12;
 
 /// Slot of each H18 tier; `None` = not traced. MUST follow the node's `TRACE_TIERS_H18`.
 const H18_SLOTS: [Option<u8>; crate::models::H18_TIER_COUNT] = [Some(6), Some(5), Some(8), Some(7), Some(9), Some(10), Some(11)];
@@ -212,7 +212,7 @@ const ATTN_SEQ: [(u32, u32, u32, u32, u32, u32); SLOTS] = [
     (8, 24, 32, 0, 0, 0),
     (8, 24, 32, 0, 0, 0),
     (48, 0, 8, 0, 0, 0),
-    (10, 30, 32, 0, 0, 0),
+    (30, 0, 8, 0, 0, 0),
     (16, 48, 48, 0, 0, 0),
     (11, 34, 64, 11, 0, 0),
     (40, 0, 1, 9, 4, 2),
@@ -232,7 +232,7 @@ const CHAIN_CTX: [Option<(ChainCtx, u32, u32)>; SLOTS] = [
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 316, embd_entry: 250, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 250, 251)),
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
-    Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 593, embd_entry: 431, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 431, 432)),
+    Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30, n_layers: 30, layer_base: 568, embd_entry: 266, eps: 9.999999974752427e-07, embd_scale: 53.06599807739258, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 266, 267)),
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 626, embd_entry: 496, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 496, 497)),
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 45, layer_base: 1079, embd_entry: 802, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 802, manifest::NONE)),
     Some((ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
@@ -314,9 +314,9 @@ static INKLING_2_MINI_PREFIX: PrefixCtx = match PREFIXES {
     _ => panic!(),
 };
 
-/// Prefix context of the H18 tier 2. MUST equal the node's `MINICPM_V_4_7_PREFIX`.
-static MINICPM_V_4_7_PREFIX: PrefixCtx = match PREFIXES {
-    [Some(p), ..] => PrefixCtx { embd_entry: 431, norm_entry: 432, ..p },
+/// Prefix context of the H18 tier 2. MUST equal the node's `GEMMA_4_26B_A4B_PREFIX`.
+static GEMMA_4_26B_A4B_PREFIX: PrefixCtx = match PREFIXES {
+    [_, _, Some(p), ..] => PrefixCtx { embd_entry: 266, norm_entry: 267, embd_scale: 53.06599807739258, ..p },
     _ => panic!(),
 };
 
@@ -397,7 +397,7 @@ pub fn prefix_ctx(slot: u8) -> Option<&'static PrefixCtx> {
     match slot {
         DECISION_SLOT => return Some(&KEV_PREFIX),
         7 => return Some(&INKLING_2_MINI_PREFIX),
-        8 => return Some(&MINICPM_V_4_7_PREFIX),
+        8 => return Some(&GEMMA_4_26B_A4B_PREFIX),
         9 => return Some(&QWEN3_8_TURBO_PREFIX),
         10 => return Some(&GLM5_3_FLASH_PREFIX),
         11 => return Some(&DEEPSEEK41_PREFIX),
@@ -535,7 +535,7 @@ impl TierManifest {
     /// then the meta leaf.
     pub fn n_leaves(&self) -> usize {
         match &self.chain {
-            Some(c) => (chain::n_pos_leaves(self.n_products as u64, c.n_layers as u64, if c.n_used > 0 { c.n_layers as u64 } else { 0 }) + c.n_sel as u64 + c.n_engram as u64) as usize,
+            Some(c) => (chain::n_pos_leaves(self.n_products as u64, c.n_layers as u64, if c.n_used > 0 { c.n_layers as u64 } else { 0 }) + c.n_sel as u64 + c.n_engram as u64 + c.n_moe_out as u64) as usize,
             None => 2 * self.n_products as usize + 1,
         }
     }
@@ -637,6 +637,9 @@ impl TraceRecord {
             if ctx.trim_last && before_output {
                 pos[chain::resid_leaf(np, last, Resid::Attn) as usize] = empty;
                 pos[chain::resid_leaf(np, last, Resid::Out) as usize] = empty;
+                if ctx.n_moe_out > 0 {
+                    pos[chain::moe_out_leaf(np, &ctx, last) as usize] = empty;
+                }
             }
             if ctx.n_used > 0 {
                 for l in 0..ctx.n_layers as u64 {
@@ -1061,11 +1064,14 @@ pub struct ResidDraw {
     pub looped: Option<manifest::LoopLinks>,
     pub site: u8,
     pub moe_out: u32,
+    /// Split FFN layer (same three sites) and its dense down product.
+    pub split: Option<manifest::SplitFfnLinks>,
+    pub down: u64,
 }
 
 impl ResidDraw {
     pub fn dst_leaf(&self, np: u64) -> u32 {
-        if self.looped.is_some() && self.site == 1 {
+        if (self.looped.is_some() || self.split.is_some()) && self.site == 1 {
             return self.moe_out;
         }
         chain::resid_leaf(np, self.layer, self.kind) as u32
@@ -1099,6 +1105,13 @@ impl ResidDraw {
     }
 
     pub fn src_leaf(&self, np: u64) -> Option<u32> {
+        if self.split.is_some() {
+            return match self.site {
+                0 if self.layer > 0 => Some(chain::resid_leaf(np, self.layer - 1, Resid::Out) as u32),
+                2 => Some(chain::resid_leaf(np, self.layer, Resid::Attn) as u32),
+                _ => None,
+            };
+        }
         if let Some(lp) = self.looped {
             return match self.site {
                 0 if lp.block_start == 0 => Some(chain::resid_leaf(np, lp.prev as u64, Resid::Out) as u32),
@@ -1237,9 +1250,11 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
             hc: None,
             stream: 0,
             engram_out: None,
-            looped: Some(ll.looped?),
+            looped: if ll.split.is_some() { None } else { Some(ll.looped?) },
             site,
             moe_out: chain::moe_out_leaf(m.n_products as u64, &ctx, layer) as u32,
+            split: ll.split,
+            down: ll.down as u64,
         };
         return Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid, n_layers, extra });
     }
@@ -1260,7 +1275,7 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
         }
         None => (d[2] % (4 * dim).div_ceil(B3_CHUNK as u64).max(1), 0),
     };
-    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe, hc: ll.hc, stream, engram_out: ll.engram.map(|e| e.out_leaf), looped: None, site: 0, moe_out: 0 }, n_layers, extra })
+    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe, hc: ll.hc, stream, engram_out: ll.engram.map(|e| e.out_leaf), looped: None, site: 0, moe_out: 0, split: None, down: 0 }, n_layers, extra })
 }
 
 impl ChainDraw {
@@ -1306,6 +1321,17 @@ impl ChainDraw {
         if r.looped.is_some() {
             if let Some(moe) = &r.moe {
                 add(r.t, 2 * moe.gate_exps);
+            }
+        }
+        if r.split.is_some() {
+            match r.site {
+                1 => add(r.t, chain::resid_leaf(np, r.layer, Resid::Attn) as u32),
+                2 => {
+                    add(r.t, 2 * r.down as u32);
+                    add(r.t, 2 * r.down as u32 + 1);
+                    add(r.t, r.moe_out);
+                }
+                _ => {}
             }
         }
         for &(t, l) in &self.extra {
@@ -1427,11 +1453,11 @@ pub fn chain_opening(
             },
             (manifest::LINK_GLU, Some(l)) if p.experts => {
                 let y = cap(p.t, *l)?;
-                let per_slot = m.entry(p.g_rank).k * 4 / B3_CHUNK as u64;
-                if per_slot == 0 {
+                let k = m.entry(p.g_rank).k;
+                if k == 0 || !k.is_multiple_of(32) {
                     return None;
                 }
-                let c = p.slot * per_slot + block? / chain::CHUNK_BLOCKS;
+                let c = (p.slot * k + block? * 32) / (B3_CHUNK / 4) as u64;
                 LinkOpening::Source { src: m.entry_opening(pl.src as u64), y: leaf_chunk(rec, p.t, *l, y, c)?, ids: Some(expert_ids(y, p.n_used)?) }
             }
             (manifest::LINK_HEAD_SLICE, Some(l)) => {
@@ -1546,9 +1572,53 @@ pub fn chain_opening(
     };
     let rtok = tok(r.t)?;
     let dst = cap(r.t, r.dst_leaf(np))?;
-    let looped_resid = match r.looped {
-        None => None,
-        Some(lp) => {
+    let looped_resid = match (r.looped, r.split) {
+        (None, Some(sp)) => {
+            let dim = m.entry(r.rank).m;
+            let off = r.c * B3_CHUNK as u64 / 4;
+            let n = (dim.checked_sub(off)?).min(B3_CHUNK as u64 / 4);
+            let src = match r.src_leaf(np) {
+                Some(l) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
+                None if r.site == 0 => {
+                    let (e, range) = row_opening(m, index, ctx.embd_entry as u64, rtok as u64)?;
+                    ResidSrc::Token(e, range)
+                }
+                None => ResidSrc::None,
+            };
+            let whole = |leaf: u32| -> Option<LeafBytes> { Some(leaf_bytes(rec, r.t, leaf, cap(r.t, leaf)?)) };
+            let add = match r.site {
+                0 => ResidAdd::Normed { y: whole(2 * r.rank as u32 + 1)?, norm: bytes_range(m, index, ll.post_attn as u64, 4 * off, 4 * n)? },
+                1 => {
+                    let moe = r.moe.as_ref()?;
+                    let n_used = ctx.n_used as u64;
+                    let per_slot = dim * 4 / B3_CHUNK as u64;
+                    let n_exp = m.entry(moe.router as u64).m;
+                    let down_leaf = 2 * moe.down_exps + 1;
+                    let down_y = cap(r.t, down_leaf)?;
+                    let router_leaf = chain::router_leaf(np, ctx.n_layers as u64, r.layer) as u32;
+                    let row = draw::point(seed, chain::RESID_POINT)[3] % n_exp;
+                    ResidAdd::SplitMoe(Box::new(SplitMoe {
+                        scores: whole(router_leaf)?,
+                        ids: expert_ids(down_y, n_used)?,
+                        slots: (0..n_used).map(|sl| leaf_chunk(rec, r.t, down_leaf, down_y, sl * per_slot + r.c)).collect::<Option<Vec<_>>>()?,
+                        router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
+                        resid: whole(chain::resid_leaf(np, r.layer, Resid::Attn) as u32)?,
+                        norm: bytes_range(m, index, moe.ffn_norm as u64, 0, 4 * dim)?,
+                        exp_scale: bytes_range(m, index, sp.exp_scale as u64, 0, 4 * n_exp)?,
+                    }))
+                }
+                _ => ResidAdd::SplitOut(Box::new(SplitOut {
+                    mlp: whole(2 * r.down as u32 + 1)?,
+                    moe: whole(r.moe_out)?,
+                    mlp_norm: bytes_range(m, index, sp.post_mlp as u64, 0, 4 * dim)?,
+                    moe_norm: bytes_range(m, index, sp.post_moe as u64, 0, 4 * dim)?,
+                    norm: bytes_range(m, index, ll.post_ffn as u64, 4 * off, 4 * n)?,
+                })),
+            };
+            Some((src, add))
+        }
+        (None, None) => None,
+        (Some(lp), _) => {
             use keryx_verifiable_inference::opening::ConvTap;
             let dim = m.entry(r.rank).m;
             let src = match r.src_leaf(np) {
@@ -1705,7 +1775,7 @@ pub fn chain_opening(
     let lo = r.c * per;
     let row = lo + (dr[3] >> 32) % per.min(pe.m.checked_sub(lo).filter(|&n| n > 0)?);
     // a looped slot feeds its residual from the output projection on the attention site only
-    let feed = if r.looped.is_some() && r.site != 0 {
+    let feed = if (r.looped.is_some() || r.split.is_some()) && r.site != 0 {
         FeedRow::default()
     } else {
         FeedRow {
@@ -1730,6 +1800,13 @@ pub fn chain_opening(
                 row: range_proof(index, first, last)?,
             })
         }
+        // the dense half of a split layer: one row of its down product
+        None if r.split.is_some() && r.site == 2 => Some(ExpertRow {
+            entry: m.entry_opening(r.down),
+            x: cap(r.t, 2 * r.down as u32)?.to_vec(),
+            x_path: b3_path(rpos, 2 * r.down as usize),
+            row: row_opening(m, index, r.down, row)?.1,
+        }),
         None => None,
     };
     let n = points.len();
@@ -2058,24 +2135,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "tier 2 moves to Gemma-4-26B-A4B: its manifests are not built yet"]
     fn h18_tier_2_matches_the_node() {
-        use crate::models::MINICPM_V_4_7;
-        assert_eq!(slot(&MINICPM_V_4_7.model_id, 2), Some(8));
+        use crate::models::GEMMA_4_26B_A4B;
+        assert_eq!(slot(&GEMMA_4_26B_A4B.model_id, 2), Some(8));
         let hex = |m: &TierManifest| hex::encode(m.m_t);
         let p = TierManifest::for_tier(8).unwrap();
-        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("2c85883160fc25d2ad4e4e395062d35b59da50950a3fa139c6530da21fe86d69", 433, 431));
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("2c26c42de0d2ee50e165c866ba2743bc257bb4cfade32fbb2653460e14770939", 268, 266));
         let c = TierManifest::for_chain(8).unwrap();
-        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("b3f5b984a13153d671c74b018434bafb99dd15aeab59ed96246ba0017ae651c9", 633, 431));
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("31f0759e0ad1c413dfc74477dc7ff1bd97b5080bad7fad80035ee8bcda717a02", 598, 266));
         let a = TierManifest::for_attn(8).unwrap();
-        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("626f96bde1b84901bfffacd59a84b09a95a65b3101dff656afe31164b9a20ad9", 773, 431));
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("ba8d487d2e8370c6fb682ecccfaac4fee8051b000e7151f49f2f4656bc5fcd71", 659, 266));
         let ac = a.chain.unwrap();
-        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_used, ac.n_attn, ac.n_recur, ac.seq_heads), (40, 593, 431, true, 8, 10, 30, 32));
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_used, ac.n_attn, ac.n_recur, ac.seq_heads, ac.n_moe_out), (30, 568, 266, true, 8, 30, 0, 8, 30));
         let pre = prefix_ctx(8).unwrap();
-        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (6, 431, 432, prefix_ctx(0).unwrap().table));
-        assert_eq!((p.entry(431).role, p.entry(432).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
-        let gated = a.entries.iter().filter(|(e, _)| matches!(e.chain, Chain::Layer(ll) if ll.moe.is_some_and(|m| m.shexp_gate != manifest::NONE && m.probs_bias == manifest::NONE))).count();
-        assert_eq!(gated, 40);
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (7, 266, 267, prefix_ctx(2).unwrap().table));
+        assert_eq!((p.entry(266).role, p.entry(267).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        let split = a.entries.iter().filter(|(e, _)| matches!(e.chain, Chain::Layer(ll) if ll.split.is_some() && ll.moe.is_some_and(|m| m.gating == manifest::GATING_SOFTMAX_UNIT))).count();
+        assert_eq!(split, 30);
+        assert!(decision_ctx(8).is_none());
     }
 
     #[test]
@@ -2436,6 +2513,7 @@ mod tests {
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
         let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_tier(tier).expect("audited tier");
         let index = WeightIndex::build_from_gguf(&gguf, spec.model_id).unwrap();
 

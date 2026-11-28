@@ -5,7 +5,7 @@ use crate::manifest::{self, Chain};
 use crate::merkle::{B3_CHUNK, Hash, b3_fold, b3_leaf_from_chunk, b3_verify};
 use crate::opening::{ChunkRange, EntryOpening, ExpertIds, HcMoe, HcSource, LeafBytes, LeafChunk, LinkOpening, Point, ResidAdd, ResidOpening, ResidPoint, ResidSrc};
 use crate::attn::Partial;
-use crate::attn_blocks::{BlockTree, PrunedTree, block_params, check_leaf, check_node, check_root_lse, child_weights, decode_partials, lse, open_partial, partial_len, partials_root, root_lse_tol};
+use crate::attn_blocks::{BlockTree, PrunedTree, check_leaf, check_node, check_root_lse, child_weights, decode_partials, lse, open_partial, partial_len, partials_root, root_lse_tol};
 use crate::opening::{AttnOpening, PrefixPoint};
 use crate::prefix::{PrefixCtx, THRESHOLD, expected_input, verify_prefix_point_at};
 use crate::verify::{Fail, PosShape, Report, ResponseCtx, TierCtx, open_bytes, open_entry, open_row, verify_point_at};
@@ -636,8 +636,7 @@ pub fn verify_chain_point_half(
             }
             let n_used = ctx.n_used as u64;
             let body = n_used * k * 4;
-            let per_slot = k * 4 / B3_CHUNK as u64;
-            if per_slot == 0 || (k * 4) % B3_CHUNK as u64 != 0 {
+            if k == 0 || !k.is_multiple_of(32) || !body.is_multiple_of(B3_CHUNK as u64) {
                 return Err(Fail::Shape);
             }
             let total = body + 4 * n_used;
@@ -653,9 +652,13 @@ pub fn verify_chain_point_half(
             }
             let x_one = crate::verify::x_len(k, o.layout) as usize;
             let xs = p.x.get(o.slot as usize * x_one..(o.slot as usize + 1) * x_one).ok_or(Fail::Shape)?;
-            let c = o.slot * per_slot + link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)? / CHUNK_BLOCKS;
+            // the slot's rows need not fill whole chunks: keep the part of the chunk in the slot
+            let (per, start) = ((B3_CHUNK / 4) as u64, o.slot * k);
+            let c = (start + link_block(seed, i, xs, o.layout, k).ok_or(Fail::Shape)? * 32) / per;
             let h = leaf_chunk(&o.pos_root, &shape, gate_y, y, total, c)?;
-            glu_link(xs, o.layout, k as usize, ((c - o.slot * per_slot) * B3_CHUNK as u64 / 128) as usize, &h)?;
+            let (lo, hi) = ((c * per).max(start), ((c + 1) * per).min(start + k));
+            let vals = h.get((lo - c * per) as usize..(hi - c * per) as usize).ok_or(Fail::Shape)?;
+            glu_link(xs, o.layout, k as usize, ((lo - start) / 32) as usize, vals)?;
         }
         (manifest::LINK_GLU | manifest::LINK_DIRECT, LinkOpening::Source { src, y, ids: None }) if o.input.n_exp == 1 => {
             let se = open_entry(tier, src, pl.src as u64)?;
@@ -759,8 +762,9 @@ pub fn verify_chain_point_half(
                 manifest::LINK_MIX_HEAD if lp.out_query != manifest::NONE => 4,
                 _ => return Err(Fail::Manifest),
             };
-            let xs = if o.input.n_exp > 1 {
-                let x_one = crate::verify::x_len(k, o.layout) as usize;
+            let x_one = crate::verify::x_len(k, o.layout) as usize;
+            // routed experts read one shared input row, or one row per slot
+            let xs = if o.input.n_exp > 1 && p.x.len() != x_one {
                 p.x.get(o.slot as usize * x_one..(o.slot as usize + 1) * x_one).ok_or(Fail::Shape)?
             } else {
                 &p.x[..]
@@ -967,7 +971,7 @@ pub fn route_weights_gated(scores: &[f32], bias: Option<&[f32]>, ids: &[u32], w_
             })
             .collect(),
         (0, Some(_)) => scores.iter().map(|&x| 1.0 / (1.0 + libm::exp(-(x as f64)))).collect(),
-        (0, None) => {
+        (0 | manifest::GATING_SOFTMAX_UNIT, None) => {
             let top = scores.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(x as f64));
             let e: Vec<f64> = scores.iter().map(|&x| libm::exp(x as f64 - top)).collect();
             let z: f64 = e.iter().sum();
@@ -1278,8 +1282,8 @@ fn verify_loop_resid(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &
     let t = resid_position(ctx, resp, layer, d[0])?;
     let shape = shape(tier, ctx, p.tok);
     let le = open_entry(tier, &p.layer, ctx.layer_base as u64 + layer)?;
-    let (ll, lp) = match le.chain {
-        Chain::Layer(ll) if le.role == manifest::ROLE_LAYER && ll.layer as u64 == layer => (ll, ll.looped.ok_or(Fail::Manifest)?),
+    let ll = match le.chain {
+        Chain::Layer(ll) if le.role == manifest::ROLE_LAYER && ll.layer as u64 == layer => ll,
         _ => return Err(Fail::Manifest),
     };
     let moe = ll.moe.ok_or(Fail::Manifest)?;
@@ -1310,6 +1314,11 @@ fn verify_loop_resid(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &
     if off + n > dim as usize {
         return Err(Fail::Shape);
     }
+    if let Some(sp) = ll.split {
+        let at = SplitSite { tier, ctx, shape: &shape, pos_root: &pos_root, seed, layer, dim, c, off, n };
+        return at.verify(&ll, &moe, &sp, site, p, &dst);
+    }
+    let lp = ll.looped.ok_or(Fail::Manifest)?;
     if site == 1 {
         let ResidAdd::LoopMoe(m) = &p.add else { return Err(Fail::Shape) };
         if p.src != ResidSrc::None {
@@ -1355,6 +1364,147 @@ fn verify_loop_resid(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &
     };
     let ok = (0..n).all(|j| (dst[j] as f64 - (src[j] as f64 + add[j])).abs() <= EPS_RESID * ((src[j] as f64).abs() + mag[j]) + 4.0 * f32::MIN_POSITIVE as f64);
     if ok { Ok(()) } else { Err(Fail::Mismatch) }
+}
+
+/// A residual site of a split FFN layer, on chunk `c` (values `off .. off + n`) of `dim`.
+struct SplitSite<'a> {
+    tier: &'a TierCtx,
+    ctx: &'a ChainCtx,
+    shape: &'a PosShape,
+    pos_root: &'a Hash,
+    seed: &'a Hash,
+    layer: u64,
+    dim: u64,
+    c: u64,
+    off: usize,
+    n: usize,
+}
+
+impl SplitSite<'_> {
+    /// Site 0 the attention residual, 1 the scaled routed sum, 2 the layer output.
+    fn verify(&self, ll: &manifest::LayerLinks, moe: &manifest::MoeLinks, sp: &manifest::SplitFfnLinks, site: u64, p: &ResidPoint, dst: &[f32]) -> Result<(), Fail> {
+        let (tier, ctx, np) = (self.tier, self.ctx, self.tier.n_products);
+        let (layer, dim, total, off, n) = (self.layer, self.dim, 4 * self.dim, self.off, self.n);
+        if moe.gating != manifest::GATING_SOFTMAX_UNIT || moe.probs_bias != manifest::NONE || moe.shexp_gate != manifest::NONE {
+            return Err(Fail::Manifest);
+        }
+        if site == 1 {
+            let ResidAdd::SplitMoe(m) = &p.add else { return Err(Fail::Shape) };
+            if p.src != ResidSrc::None {
+                return Err(Fail::Shape);
+            }
+            let (out, mags) = self.routed(moe, sp, m)?;
+            let ok = dst.iter().zip(out.iter().zip(&mags)).all(|(&y, (&v, &m))| (y as f64 - v).abs() <= EPS_RESID * m + 4.0 * f32::MIN_POSITIVE as f64);
+            return if ok { Ok(()) } else { Err(Fail::Mismatch) };
+        }
+        if !(RESID_CHUNK_RMS_MIN..=RESID_RMS_MAX).contains(&rms(dst)) {
+            return Err(Fail::Mismatch);
+        }
+        let (shape, pos_root) = (self.shape, self.pos_root);
+        let src: Vec<f32> = match (site, &p.src) {
+            (0, ResidSrc::Token(e, r)) if layer == 0 => {
+                let row = embedding(tier, ctx, &(e.clone(), r.clone()), p.tok, dim)?;
+                row[off..off + n].iter().map(|&v| (v as f64 * ctx.embd_scale) as f32).collect()
+            }
+            (0, ResidSrc::Chunk(sc)) if layer > 0 => leaf_chunk(pos_root, shape, resid_leaf(np, layer - 1, Resid::Out), sc, total, self.c)?,
+            (2, ResidSrc::Chunk(sc)) => leaf_chunk(pos_root, shape, resid_leaf(np, layer, Resid::Attn), sc, total, self.c)?,
+            _ => return Err(Fail::Shape),
+        };
+        match (site, &p.add) {
+            (0, ResidAdd::Normed { y, norm }) if ll.post_attn != manifest::NONE => {
+                let yv = whole_leaf(pos_root, shape, 2 * ll.proj as u64 + 1, y, total)?;
+                let w = f32_weights(tier, norm, ll.post_attn, dim, off as u64, n as u64)?;
+                let add: Vec<f64> = rms_scaled(&yv, ctx.eps, 1.0)[off..off + n].iter().zip(&w).map(|(a, &b)| a * b as f64).collect();
+                residual_link(dst, &add, &src, 1.0)
+            }
+            (2, ResidAdd::SplitOut(o)) if ll.post_ffn != manifest::NONE => {
+                let mlp = whole_leaf(pos_root, shape, 2 * ll.down as u64 + 1, &o.mlp, total)?;
+                let routed = whole_leaf(pos_root, shape, moe_out_leaf(np, ctx, layer), &o.moe, total)?;
+                let w1 = f32_weights(tier, &o.mlp_norm, sp.post_mlp, dim, 0, dim)?;
+                let w2 = f32_weights(tier, &o.moe_norm, sp.post_moe, dim, 0, dim)?;
+                let wf = f32_weights(tier, &o.norm, ll.post_ffn, dim, off as u64, n as u64)?;
+                let (h1, h2) = (rms_norm(&mlp, &w1, ctx.eps), rms_norm(&routed, &w2, ctx.eps));
+                let sum: Vec<f64> = h1.iter().zip(&h2).map(|(a, b)| a + b).collect();
+                let inv = 1.0 / libm::sqrt(sum.iter().map(|v| v * v).sum::<f64>() / sum.len().max(1) as f64 + ctx.eps);
+                let scale = match ll.scale {
+                    manifest::NONE => 1.0,
+                    bits => f32::from_bits(bits) as f64,
+                };
+                if !scale.is_finite() || !inv.is_finite() {
+                    return Err(Fail::Manifest);
+                }
+                // the two halves may cancel: the rounding of each scales with its own size over the sum's
+                let ok = (0..n).all(|j| {
+                    let (w, s) = (wf[j] as f64, src[j] as f64);
+                    let a = sum[off + j] * inv * w;
+                    let mag = a.abs() + s.abs() + (h1[off + j].abs() + h2[off + j].abs()) * inv * w.abs();
+                    (dst[j] as f64 - scale * (a + s)).abs() <= EPS_RESID * scale.abs() * mag + f32::MIN_POSITIVE as f64
+                });
+                if ok { Ok(()) } else { Err(Fail::Mismatch) }
+            }
+            _ => Err(Fail::Shape),
+        }
+    }
+
+    /// `sum_e w_e s_e down_e` on the chunk, the routed ids and weights checked against the router
+    /// scores, one router row against the normed attention residual. Values and magnitudes.
+    fn routed(&self, moe: &manifest::MoeLinks, sp: &manifest::SplitFfnLinks, m: &crate::opening::SplitMoe) -> Result<(Vec<f64>, Vec<f64>), Fail> {
+        let (tier, ctx, np, dim) = (self.tier, self.ctx, self.tier.n_products, self.dim);
+        let (shape, pos_root) = (self.shape, self.pos_root);
+        let n_used = ctx.n_used as u64;
+        if n_used == 0 || m.slots.len() as u64 != n_used {
+            return Err(Fail::Shape);
+        }
+        let re = open_entry(tier, &m.router_row.0, moe.router as u64)?;
+        if re.role != manifest::ROLE_ROUTER || re.k != dim {
+            return Err(Fail::Manifest);
+        }
+        let n_exp = re.m;
+        let scores = whole_leaf(pos_root, shape, router_leaf(np, ctx.n_layers as u64, self.layer), &m.scores, 4 * n_exp)?;
+        let per_slot = dim * 4 / B3_CHUNK as u64;
+        if per_slot == 0 || !(dim * 4).is_multiple_of(B3_CHUNK as u64) {
+            return Err(Fail::Shape);
+        }
+        let body = n_used * dim * 4;
+        let total = body + 4 * n_used;
+        let y_leaf = 2 * moe.down_exps as u64 + 1;
+        let ids_leaf = chunk_leaf_raw(&m.ids, total, body / B3_CHUNK as u64)?;
+        if !b3_verify(pos_root, shape.n_leaves, y_leaf, &ids_leaf, &m.slots[0].leaf_path) {
+            return Err(Fail::Trace);
+        }
+        let ids: Vec<u32> = m.ids.chunk.get(..4 * n_used as usize).ok_or(Fail::Shape)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let w = route_weights_gated(&scores, None, &ids, f32::from_bits(moe.w_scale) as f64, moe.gating).ok_or(Fail::Mismatch)?;
+        let es = f32_weights(tier, &m.exp_scale, sp.exp_scale, n_exp, 0, n_exp)?;
+        if es.iter().any(|v| !v.is_finite()) {
+            return Err(Fail::Manifest);
+        }
+
+        let h = whole_leaf(pos_root, shape, resid_leaf(np, self.layer, Resid::Attn), &m.resid, 4 * dim)?;
+        let wn = f32_weights(tier, &m.norm, moe.ffn_norm, dim, 0, dim)?;
+        let unit = 1.0 / libm::sqrt(dim as f64);
+        let v: Vec<f64> = rms_norm(&h, &wn, ctx.eps).iter().map(|x| x * unit).collect();
+        let row = draw::point(self.seed, RESID_POINT)[3] % n_exp;
+        let (wr, in_round) = router_row(tier, &re, &m.router_row.1, row, dim)?;
+        let (mut dot, mut mag) = (0f64, 0f64);
+        for (&wj, &vj) in wr.iter().zip(&v) {
+            dot += wj as f64 * vj;
+            mag += (wj as f64 * vj).abs();
+        }
+        if !(scores[row as usize] as f64 - dot).abs().partial_cmp(&((EPS_ROUTER + in_round) * mag + f32::MIN_POSITIVE as f64)).is_some_and(std::cmp::Ordering::is_le) {
+            return Err(Fail::Mismatch);
+        }
+
+        let ys = (0..n_used)
+            .map(|s| leaf_chunk(pos_root, shape, y_leaf, &m.slots[s as usize], total, s * per_slot + self.c))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ys.iter().any(|y| y.len() != self.n) {
+            return Err(Fail::Shape);
+        }
+        let ws: Vec<f64> = w.iter().zip(&ids).map(|(a, &id)| a * es[id as usize] as f64).collect();
+        let out = (0..self.n).map(|j| ws.iter().zip(&ys).map(|(a, y)| a * y[j] as f64).sum::<f64>()).collect();
+        let mags = (0..self.n).map(|j| ws.iter().zip(&ys).map(|(a, y)| (a * y[j] as f64).abs()).sum::<f64>()).collect();
+        Ok((out, mags))
+    }
 }
 
 /// Largest `|v - q d|` of a Q8_1 value, in units of its block scale: half a step, plus the f16
@@ -1577,7 +1727,7 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
         ResidAdd::Normed { y, .. } => y_at(&y.bytes, row)?,
         ResidAdd::Moe(m) => y_at(&m.shexp.chunk, row - lo)?,
         ResidAdd::Hc(h) => y_at(&h.o.chunk, row - lo)?,
-        ResidAdd::Conv { .. } | ResidAdd::LoopMoe(_) => return Err(Fail::Unsupported),
+        ResidAdd::Conv { .. } | ResidAdd::LoopMoe(_) | ResidAdd::SplitMoe(_) | ResidAdd::SplitOut(_) => return Err(Fail::Unsupported),
     };
     let f = &op.feed;
     feed_row(tier, &shape, &pos_root, p.n_ubatch, (&pe, rank), (0, 0, 1), row, y, (&f.x, &f.x_path), &f.row, f.bias.as_ref())?;
@@ -1662,6 +1812,31 @@ fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpeni
             feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, moe.down_exps as u64), (id, slot, n_used), row, y, (&er.x, &er.x_path), &er.row, None)
         }
         (2, ResidAdd::Conv { .. }, None) if op.feed == Default::default() => Ok(()),
+        (0, ResidAdd::Normed { y, .. }, None) if ll.split.is_some() => {
+            let f = &op.feed;
+            feed_row(tier, &shape, &pos_root, p.n_ubatch, (&pe, ll.proj as u64), (0, 0, 1), row, y_at(&y.bytes, row)?, (&f.x, &f.x_path), &f.row, f.bias.as_ref())
+        }
+        (1, ResidAdd::SplitMoe(m), Some(er)) if ll.split.is_some() && op.feed == Default::default() => {
+            let moe = ll.moe.ok_or(Fail::Shape)?;
+            let de = open_entry(tier, &er.entry, moe.down_exps as u64)?;
+            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
+                return Err(Fail::Manifest);
+            }
+            let n_used = ctx.n_used as u64;
+            let slot = (d[3] >> 48) % n_used.max(1);
+            let s = 4 * slot as usize;
+            let id = u32::from_le_bytes(m.ids.chunk.get(s..s + 4).ok_or(Fail::Shape)?.try_into().unwrap()) as u64;
+            let y = y_at(&m.slots.get(slot as usize).ok_or(Fail::Shape)?.chunk, row - lo)?;
+            feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, moe.down_exps as u64), (id, slot, n_used), row, y, (&er.x, &er.x_path), &er.row, None)
+        }
+        // the dense half: one row of its down product, carried as a single-expert row
+        (2, ResidAdd::SplitOut(o), Some(er)) if op.feed == Default::default() => {
+            let de = open_entry(tier, &er.entry, ll.down as u64)?;
+            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp != 1 || de.m != dim {
+                return Err(Fail::Manifest);
+            }
+            feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, ll.down as u64), (0, 0, 1), row, y_at(&o.mlp.bytes, row)?, (&er.x, &er.x_path), &er.row, None)
+        }
         _ => Err(Fail::Shape),
     }
 }
@@ -2095,7 +2270,7 @@ fn attn_site(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op
         let start = if a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
         (start, 2 * (hd / 32 * 34), hd)
     };
-    let (c, b) = block_params(row, partial_len(dv)).ok_or(Fail::Manifest)?;
+    let (c, b) = crate::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some()).ok_or(Fail::Manifest)?;
     let tree = BlockTree::new(start, t + 1, c, b).ok_or(Fail::Manifest)?;
     let keep = match (&ll.dsa, &op.sel) {
         (None, None) => None,
@@ -2451,6 +2626,85 @@ fn rel_query(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &AttnOpenin
     Ok((q, r, sink))
 }
 
+/// The relative query of the drawn head, the distance biases of positions `[p0, p1)` (joined
+/// to the f16 attention mask) and their cached key and value rows.
+#[allow(clippy::type_complexity)]
+fn rel_node<'a>(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &'a AttnOpening, s: &AttnSite, (p0, p1): (u64, u64)) -> Result<(Vec<f64>, Vec<f64>, Vec<&'a [u8]>, Vec<&'a [u8]>), Fail> {
+    let rel = s.ll.rel.ok_or(Fail::Shape)?;
+    let ro = op.rel.as_deref().ok_or(Fail::Shape)?;
+    let shape = gqa_shape(&s.a);
+    let g = shape.group().ok_or(Fail::Manifest)?;
+    let hd = shape.head_dim;
+    let (kv, _) = gqa_heads(s, g);
+    let (q, r, sink) = rel_query(tier, ctx, resp, op, s, &rel, ro)?;
+    let (nr, extent) = (rel.n_rel as u64, rel.extent as u64);
+    // distances t - p for p in [p0, p1): the table columns [t + 1 - p1, t - p0] below `extent`
+    let (dlo, dhi) = (s.t + 1 - p1, s.t - p0);
+    let cols = if dlo < extent {
+        let hi = dhi.min(extent - 1);
+        let be = open_entry(tier, &ro.bias.0, rel.rel_bias as u64)?;
+        if be.role != manifest::ROLE_NORM || be.wtype != 0 || be.k != nr || be.m != extent {
+            return Err(Fail::Manifest);
+        }
+        f32s(&open_bytes(tier, &be, &ro.bias.1, 4 * nr * dlo, 4 * nr * (hi + 1 - dlo))?)
+    } else {
+        if ro.bias != Default::default() {
+            return Err(Fail::Shape);
+        }
+        Vec::new()
+    };
+    let bias: Vec<f64> = (p0..p1)
+        .map(|p| {
+            let d = s.t - p;
+            let table = if d < extent {
+                let o = ((d - dlo) * nr) as usize;
+                cols[o..o + nr as usize].iter().zip(&r).map(|(&w, &x)| w as f64 * x).sum::<f64>()
+            } else {
+                0.0
+            };
+            // the bias joins the f16 attention mask
+            crate::f16::round((table - sink) as f32) as f64
+        })
+        .collect();
+    let (sl, n_pos) = (seq_layout(ctx), resp.n_pos as u64);
+    let krows = cache_rows(ctx, &op.seq_root, sl.kcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.kcache)?;
+    let vrows = cache_rows(ctx, &op.seq_root, sl.vcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.vcache)?;
+    Ok((q, bias, krows, vrows))
+}
+
+/// The encoded partials of the children of the node at `path` of a relative-attention draw, from
+/// the whole opening `op`, under the first arithmetic `check` accepts.
+pub fn rel_children_partials(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op: &AttnOpening, path: &[u64], check: impl Fn(&[Partial]) -> bool) -> Result<Option<Vec<u8>>, Fail> {
+    use crate::attn::{ARITHS, partial_biased};
+    use crate::attn_blocks::{decode_partials, encode_partials};
+    let s = attn_site(tier, ctx, resp, seed, op)?;
+    if s.ll.rel.is_none() || s.keep.is_some() {
+        return Err(Fail::Shape);
+    }
+    let (p0, p1) = s.node(path).ok_or(Fail::Shape)?;
+    let children = s.tree.children(path).ok_or(Fail::Shape)?;
+    let hd = s.a.head_dim as usize;
+    let (q, bias, krows, vrows) = rel_node(tier, ctx, resp, op, &s, (p0, p1))?;
+    let keys = krows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
+    let values = vrows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
+    let scale = gqa_shape(&s.a).kq_scale;
+    for &ar in ARITHS.iter() {
+        let parts: Option<Vec<Partial>> = children
+            .iter()
+            .map(|&(c0, c1)| {
+                let r = (c0 - p0) as usize..(c1 - p0) as usize;
+                partial_biased(ar, &q, scale, &keys[r.clone()], &values[r.clone()], &bias[r])
+            })
+            .collect();
+        let Some(parts) = parts else { continue };
+        let enc = encode_partials(&parts);
+        if decode_partials(&enc, s.dv).is_some_and(|p| check(&p)) {
+            return Ok(Some(enc));
+        }
+    }
+    Ok(None)
+}
+
 /// Phase of a relative-attention point (see [`manifest::RelLinks`]).
 #[allow(clippy::too_many_arguments)]
 fn rel_phase(
@@ -2500,39 +2754,7 @@ fn rel_phase(
     // a leaf (the root too on a one-node tree): the keys and values of the node, biased by
     // distance, against the committed partial
     let (p0, p1) = s.node(path).ok_or(Fail::Shape)?;
-    let (q, r, sink) = rel_query(tier, ctx, resp, op, s, &rel, ro)?;
-    let (nr, extent) = (rel.n_rel as u64, rel.extent as u64);
-    // distances t - p for p in [p0, p1): the table columns [t + 1 - p1, t - p0] below `extent`
-    let (dlo, dhi) = (s.t + 1 - p1, s.t - p0);
-    let cols = if dlo < extent {
-        let hi = dhi.min(extent - 1);
-        let be = open_entry(tier, &ro.bias.0, rel.rel_bias as u64)?;
-        if be.role != manifest::ROLE_NORM || be.wtype != 0 || be.k != nr || be.m != extent {
-            return Err(Fail::Manifest);
-        }
-        f32s(&open_bytes(tier, &be, &ro.bias.1, 4 * nr * dlo, 4 * nr * (hi + 1 - dlo))?)
-    } else {
-        if ro.bias != Default::default() {
-            return Err(Fail::Shape);
-        }
-        Vec::new()
-    };
-    let bias: Vec<f64> = (p0..p1)
-        .map(|p| {
-            let d = s.t - p;
-            let table = if d < extent {
-                let o = ((d - dlo) * nr) as usize;
-                cols[o..o + nr as usize].iter().zip(&r).map(|(&w, &x)| w as f64 * x).sum::<f64>()
-            } else {
-                0.0
-            };
-            // the bias joins the f16 attention mask
-            crate::f16::round((table - sink) as f32) as f64
-        })
-        .collect();
-    let sl = seq_layout(ctx);
-    let krows = cache_rows(ctx, &op.seq_root, sl.kcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.kcache)?;
-    let vrows = cache_rows(ctx, &op.seq_root, sl.vcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.vcache)?;
+    let (q, bias, krows, vrows) = rel_node(tier, ctx, resp, op, s, (p0, p1))?;
     let keys = krows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
     let values = vrows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
     let ok = match parent {

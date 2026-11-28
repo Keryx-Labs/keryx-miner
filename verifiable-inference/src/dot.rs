@@ -23,6 +23,28 @@ pub fn canonical_dot(wtype: u32, row: &[u8], k: usize, x_leaf: &[u8], layout: u8
         return Some(Recomputed { y_hat: main - min, scale });
     }
 
+    if layout == q8::MMVQ && wtype == quant::Q5_1 {
+        // the vector kernel multiplies the half scales in half precision: d5 d8 and m5 s8 are rounded to f16
+        let (mut y_hat, mut mag) = (0f64, 0f64);
+        for (blk, xb) in row.chunks_exact(24).zip(x_leaf.chunks_exact(36)).take(k / 32) {
+            let (d5, m5) = (crate::f16::read(blk, 0), crate::f16::read(blk, 2));
+            let (d8, s8) = (crate::f16::read(xb, 0), crate::f16::read(xb, 2));
+            let qh = u32::from_le_bytes(blk[4..8].try_into().ok()?);
+            let (mut sumi, mut absi) = (0i64, 0i64);
+            for j in 0..32 {
+                let lo = if j < 16 { blk[8 + j] & 0x0f } else { blk[8 + j - 16] >> 4 };
+                let q = (lo | ((((qh >> j) & 1) as u8) << 4)) as i64;
+                let p = q * (xb[4 + j] as i8) as i64;
+                sumi += p;
+                absi += p.abs();
+            }
+            let (dd, ms) = (crate::f16::round(d5 * d8) as f64, crate::f16::round(m5 * s8) as f64);
+            y_hat += dd * sumi as f64 + ms;
+            mag += dd.abs() * absi as f64 + ms.abs();
+        }
+        return Some(Recomputed { y_hat, scale: scale.max(mag) });
+    }
+
     if layout == q8::MMQ_D2S6 && wtype == quant::Q2_K {
         let sums = q8::d2s6_sums(x_leaf, k)?;
         let (mut main, mut min) = (0f64, 0f64);

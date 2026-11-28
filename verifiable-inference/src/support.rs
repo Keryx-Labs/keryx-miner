@@ -70,7 +70,7 @@ fn attn_layer<'a>(
     }
     let mla = a.mla_rank != 0;
     let (row, dv) = if mla { (hd / 32 * 34, a.mla_rank as usize) } else { (2 * (hd / 32 * 34), hd) };
-    let (c, b) = block_params(row, partial_len(dv)).ok_or("block parameters")?;
+    let (c, b) = crate::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some()).ok_or("block parameters")?;
     for t in [0, 1, n_pos_max / 2, n_pos_max - 1] {
         let start = if !mla && a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
         BlockTree::new(start, t + 1, c, b).ok_or(format!("block tree at {t}"))?;

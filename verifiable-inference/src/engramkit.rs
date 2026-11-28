@@ -86,7 +86,7 @@ pub fn build_link(unigram: bool) -> LinkKit {
     let mut p0 = crate::testkit::serialize(&product);
     p0.extend_from_slice(&manifest::chain_bytes(&product.chain));
     product.chain = Chain::Layer(LayerLinks {
-        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: Some(e), looped: None, rel: None,
+        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: Some(e), looped: None, rel: None, split: None,
     });
     product.name = "blk.0".into();
     product.role = manifest::ROLE_LAYER;
@@ -244,7 +244,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     e.gate = 3;
     e.out_leaf = crate::chain::engram_leaf(1, 2, 0, 0, 0) as u32;
     let layer = |l: u32, eg: Option<EngramLinks>| {
-        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: eg, looped: None, rel: None })
+        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: eg, looped: None, rel: None, split: None })
     };
     let entries = vec![
         entry("blk.1.engram_kv.weight", manifest::ROLE_PRODUCT, crate::quant::Q8_0, 512, (R_NHC + 1) * R_D, 0, Chain::None),

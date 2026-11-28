@@ -95,7 +95,7 @@ pub fn build(swap: bool) -> CompKit {
         sinks: NONE, sel: NONE, n_top: 0, row_len: 640, iq: NONE, iw: NONE, topk_src: NONE, cand: NONE, cand_n: 0, cand_bs: 0, pick: 0,
     };
     let none_link = Chain::Product(ProductLink { layer: 0, link: manifest::LINK_NONE, norm: NONE, src: NONE });
-    let layer = LayerLinks { layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: Some(comp), engram: None, looped: None, rel: None };
+    let layer = LayerLinks { layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: Some(comp), engram: None, looped: None, rel: None, split: None };
     let entries = vec![
         entry("blk.0.attn_compressor_kv.weight", manifest::ROLE_PRODUCT, crate::quant::Q8_0, 64, 512, 0, 0, none_link),
         entry("blk.0.attn_compressor_gate.weight", manifest::ROLE_PRODUCT, crate::quant::Q8_0, 64, 512, 0, 0, none_link),
@@ -270,7 +270,7 @@ pub fn build_sel(fault: SelFault) -> SelKit {
     };
     let none_link = Chain::Product(ProductLink { layer: 0, link: manifest::LINK_NONE, norm: S_NONE, src: S_NONE });
     let layer = |l: u32, c: CompLinks| {
-        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: S_NONE, post_ffn: S_NONE, scale: S_NONE, moe: None, attn: Some(a_links(l)), recur: None, hc: None, dsa: None, comp: Some(c), engram: None, looped: None, rel: None })
+        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: S_NONE, post_ffn: S_NONE, scale: S_NONE, moe: None, attn: Some(a_links(l)), recur: None, hc: None, dsa: None, comp: Some(c), engram: None, looped: None, rel: None, split: None })
     };
     let entries = vec![
         sel_entry("blk.0.indexer.attn_q_b.weight", manifest::ROLE_PRODUCT, 64, S_NIH * S_DK, none_link),
@@ -516,7 +516,7 @@ pub fn build_attn_grouped(fault: AttnFault, groups: usize, swap: bool) -> AttnKi
         beta_fast: 32f32.to_bits(), beta_slow: 1f32.to_bits(), n_ctx_orig: 65_536, eps: 1e-20f32.to_bits(), sinks: 5, sel: 0, n_top: A_NTOP as u32, row_len: 640, iq: A_NONE, iw: A_NONE, topk_src: 0, cand: A_NONE, cand_n: 0, cand_bs: 0, pick: 0,
     };
     let none_link = Chain::Product(ProductLink { layer: 0, link: manifest::LINK_NONE, norm: A_NONE, src: A_NONE });
-    let layer = LayerLinks { layer: 0, proj: 2, down: 0, post_attn: A_NONE, post_ffn: A_NONE, scale: A_NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: Some(comp), engram: None, looped: None, rel: None };
+    let layer = LayerLinks { layer: 0, proj: 2, down: 0, post_attn: A_NONE, post_ffn: A_NONE, scale: A_NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: Some(comp), engram: None, looped: None, rel: None, split: None };
     let entries = vec![
         attn_entry("blk.0.attn_q_b.weight", manifest::ROLE_PRODUCT, 64, A_NH * A_HD, 1, 0, 0, none_link),
         attn_entry("blk.0.attn_kv.weight", manifest::ROLE_PRODUCT, 64, A_HD, 1, 0, 0, none_link),

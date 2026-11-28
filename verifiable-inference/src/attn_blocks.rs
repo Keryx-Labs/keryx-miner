@@ -44,7 +44,18 @@ fn budget() -> usize {
 /// Positions per leaf and children per node for cache rows of `row_bytes` per position and
 /// partials of `partial_bytes`; `None` when a phase cannot hold two partials or one row.
 pub fn block_params(row_bytes: usize, partial_bytes: usize) -> Option<(u64, u64)> {
-    let budget = budget();
+    block_params_in(row_bytes, partial_bytes, budget())
+}
+
+/// Phase budget of a relative-attention layer, whose openings also carry its relative fields.
+pub const REL_BLOCK_BUDGET: usize = 48 * 1024;
+
+/// [`block_params`] of an attention layer; `rel` = the layer has relative-position fields.
+pub fn layer_block_params(row_bytes: usize, partial_bytes: usize, rel: bool) -> Option<(u64, u64)> {
+    block_params_in(row_bytes, partial_bytes, if rel { budget().min(REL_BLOCK_BUDGET) } else { budget() })
+}
+
+fn block_params_in(row_bytes: usize, partial_bytes: usize, budget: usize) -> Option<(u64, u64)> {
     let fit = |unit: usize| {
         let mut n = 1usize;
         while 2 * n * unit <= budget {

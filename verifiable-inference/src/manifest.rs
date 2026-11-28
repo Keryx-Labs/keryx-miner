@@ -104,6 +104,12 @@ const TAG_LOOP: u8 = 20;
 /// convolved keys and values, wrapping its links.
 const TAG_REL: u8 = 21;
 pub const GATING_SQRT_SOFTPLUS: u32 = 4;
+/// Softmax gating; the router reads the attention residual normed with the layer's router norm,
+/// scaled by `1 / sqrt(dim)`.
+pub const GATING_SOFTMAX_UNIT: u32 = 5;
+const TAG_SPLIT_FFN: u8 = 22;
+/// Fields of a split FFN descriptor.
+pub const SPLIT_FFN_FIELDS: usize = 3;
 
 /// Source of a product's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +138,8 @@ pub struct LayerLinks {
     pub engram: Option<EngramLinks>,
     pub looped: Option<LoopLinks>,
     pub rel: Option<RelLinks>,
+    /// Dense FFN and routed experts side by side, each normed before their sum.
+    pub split: Option<SplitFfnLinks>,
 }
 
 /// Relative-position attention of a layer (no rotary embedding). The query of head `h` is
@@ -580,6 +588,22 @@ impl HcLinks {
     }
 }
 
+/// Norms of a layer whose dense FFN and routed experts run side by side: `l_out = (norm(norm(mlp)
+/// post_mlp + norm(moe) post_moe) post_ffn + attn) scale`, each expert output scaled by its entry
+/// of `exp_scale` before the routed sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitFfnLinks {
+    pub post_mlp: u32,
+    pub post_moe: u32,
+    pub exp_scale: u32,
+}
+
+impl SplitFfnLinks {
+    pub fn fields(&self) -> [u32; SPLIT_FFN_FIELDS] {
+        [self.post_mlp, self.post_moe, self.exp_scale]
+    }
+}
+
 /// Routed experts of a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoeLinks {
@@ -594,7 +618,7 @@ pub struct MoeLinks {
     /// F32 gate of the shared expert, whose output is scaled by its sigmoid; `NONE` = ungated.
     pub shexp_gate: u32,
     /// Expert gating function: 0 as the bias implies (sigmoid with a selection bias, softmax
-    /// without), `GATING_SQRT_SOFTPLUS` otherwise.
+    /// without), `GATING_SQRT_SOFTPLUS` or `GATING_SOFTMAX_UNIT` otherwise.
     pub gating: u32,
 }
 
@@ -811,10 +835,23 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                 _ => None,
             }
         }
+        Some(&TAG_SPLIT_FFN) => {
+            let f = [u32a(1)?, u32a(5)?, u32a(9)?];
+            let head = 1 + 4 * SPLIT_FFN_FIELDS;
+            match parse_chain(b.get(head..)?)? {
+                (Chain::Layer(l), len) if l.split.is_none() && l.moe.is_some() && l.hc.is_none() && l.looped.is_none() => {
+                    Some((Chain::Layer(LayerLinks { split: Some(SplitFfnLinks { post_mlp: f[0], post_moe: f[1], exp_scale: f[2] }), ..l }), head + len))
+                }
+                _ => None,
+            }
+        }
         Some(&TAG_GATING) => {
             let g = u32a(1)?;
             match parse_chain(b.get(5..)?)? {
-                (Chain::Layer(l), len) if g == GATING_SQRT_SOFTPLUS && l.moe.is_some_and(|m| m.gating == 0) => {
+                (Chain::Layer(l), len)
+                    if (g == GATING_SQRT_SOFTPLUS || (g == GATING_SOFTMAX_UNIT && l.moe.is_some_and(|m| m.probs_bias == NONE)))
+                        && l.moe.is_some_and(|m| m.gating == 0) =>
+                {
                     Some((Chain::Layer(LayerLinks { moe: l.moe.map(|m| MoeLinks { gating: g, ..m }), ..l }), 5 + len))
                 }
                 _ => None,
@@ -896,7 +933,7 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                     attn,
                     recur,
                     hc: None,
-                    dsa: None, comp: None, engram: None, looped: None, rel: None,
+                    dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
                 }),
                 base + if attn.is_some() { 4 * ATTN_FIELDS } else { 0 } + if recur.is_some() { 4 * RECUR_FIELDS } else { 0 },
             ))
@@ -930,6 +967,13 @@ pub fn chain_bytes(c: &Chain) -> Vec<u8> {
                 b.extend_from_slice(&v.to_le_bytes());
             }
             b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { rel: None, ..*l })));
+        }
+        Chain::Layer(l) if l.split.is_some() => {
+            b.push(TAG_SPLIT_FFN);
+            for v in l.split.unwrap().fields() {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { split: None, ..*l })));
         }
         Chain::Layer(l) if l.moe.is_some_and(|m| m.gating != 0) => {
             b.push(TAG_GATING);
@@ -1108,7 +1152,7 @@ mod tests {
     #[test]
     fn a_gated_moe_layer_round_trips_and_ungated_layers_keep_their_bytes() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 1.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
-        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None };
+        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
         let plain = chain_bytes(&Chain::Layer(l));
         let gated = Chain::Layer(LayerLinks { moe: Some(MoeLinks { gating: GATING_SQRT_SOFTPLUS, ..moe }), ..l });
         let b = chain_bytes(&gated);
@@ -1156,7 +1200,7 @@ mod tests {
     #[test]
     fn a_loop_slot_round_trips_around_a_gated_moe_layer() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 8f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
-        let inner = LayerLinks { layer: 25, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None };
+        let inner = LayerLinks { layer: 25, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
         for pass in [0, 1] {
             let l = Chain::Layer(LayerLinks { looped: Some(loop_slot(pass)), ..inner });
             let b = chain_bytes(&l);
@@ -1166,6 +1210,27 @@ mod tests {
         }
         assert_eq!(loop_slot(0).ffn_blocks(), vec![STATE_EMBD, 5]);
         assert_eq!(LoopLinks { block_start: 1, ..loop_slot(0) }.ffn_blocks(), vec![STATE_EMBD, 5, 6]);
+    }
+
+    #[test]
+    fn a_split_ffn_layer_round_trips_with_unit_gating() {
+        let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: NONE, w_scale: 1f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: GATING_SOFTMAX_UNIT };
+        let split = SplitFfnLinks { post_mlp: 6, post_moe: 7, exp_scale: 8 };
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0.5f32.to_bits(), moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: Some(split) });
+        let b = chain_bytes(&l);
+        assert_eq!((b[0], b[1 + 4 * SPLIT_FFN_FIELDS]), (TAG_SPLIT_FFN, TAG_GATING));
+        assert_eq!(parse_chain(&b), Some((l, b.len())));
+        // unit gating needs routed experts without a selection bias
+        let biased = Chain::Layer(LayerLinks { moe: Some(MoeLinks { probs_bias: 3, ..moe }), split: None, ..match l { Chain::Layer(x) => x, _ => unreachable!() } });
+        assert!(parse_chain(&chain_bytes(&biased)).is_none());
+        // a split descriptor needs routed experts
+        let mut no_moe = chain_bytes(&Chain::Layer(LayerLinks { moe: None, split: None, ..match l { Chain::Layer(x) => x, _ => unreachable!() } }));
+        let mut head = vec![TAG_SPLIT_FFN];
+        for v in split.fields() {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+        head.append(&mut no_moe);
+        assert!(parse_chain(&head).is_none());
     }
 
     #[test]
@@ -1226,15 +1291,15 @@ mod tests {
     #[test]
     fn chain_extensions_round_trip() {
         let p = Chain::Product(ProductLink { layer: 3, link: LINK_FFN_IN, norm: 17, src: NONE });
-        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         let moe = MoeLinks { down_exps: 12, router: 30, probs_bias: 31, w_scale: 2.446f32.to_bits(), ffn_norm: 29, gate_exps: 13, shexp_gate: NONE, gating: 0 };
-        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         let attn = AttnLinks {
             q: 1, k: 2, v: 3, q_norm: NONE, k_norm: NONE, n_head: 32, n_head_kv: 2, head_dim: 128, rope_kind: 0, n_rot: 128,
             rope_base: 10_000f32.to_bits(), kq_scale: (1.0f32 / 128f32.sqrt()).to_bits(), swa_window: 0, softcap: 0, rope_freqs: NONE, v_norm: 0, gated: 0, slot: 0, mla_rank: 0, absorb: NONE, out: NONE,
         };
-        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
-        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         assert_eq!(chain_bytes(&l).len(), 25);
         assert_eq!(chain_bytes(&lm).len(), 49);
         assert_eq!(chain_bytes(&la).len(), 25 + 84);
@@ -1243,8 +1308,8 @@ mod tests {
             kind: RECUR_KDA, slot: 2, n_v_heads: 32, n_k_heads: 32, head_dim: 128, q: 40, k: 41, v: 42, conv_q: 300, conv_k: 301,
             conv_v: 302, beta: 43, decay: 44, dt: 303, a: 304, norm: 305, gate: 45, interval: 48, conv_len: 4,
         };
-        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
-        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None });
+        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         assert_eq!(chain_bytes(&lr).len(), 25 + 76);
         assert_eq!(chain_bytes(&lmr).len(), 49 + 76);
         let gated = MoeLinks { probs_bias: NONE, w_scale: 1f32.to_bits(), shexp_gate: 44, ..moe };

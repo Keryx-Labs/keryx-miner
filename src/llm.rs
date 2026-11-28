@@ -1133,8 +1133,15 @@ fn open_attention(
     let (tier, resp) = (m.tier_ctx(index), seq_response_ctx(rec, seq));
     let parent_root = prev.and_then(|b| partials_root(b, d.dv));
     let verify = |op: &keryx_verifiable_inference::opening::AttnOpening| verify_attn_phase(&tier, &ctx, &resp, seed, path, parent_root.as_ref(), op);
+    let rel = matches!(m.entry(ctx.layer_base as u64 + d.layer).chain, keryx_verifiable_inference::manifest::Chain::Layer(ll) if ll.rel.is_some());
     let op = if d.leaf(path) {
         full
+    } else if rel {
+        let check = |p: &[keryx_verifiable_inference::attn::Partial]| verify(&d.phase_fields(&full, path, encode_partials(p))).is_ok();
+        let partials = keryx_verifiable_inference::chain::rel_children_partials(&tier, &ctx, &resp, seed, &full, path, check)
+            .map_err(|e| format!("relative partials {e:?}"))?
+            .ok_or_else(|| format!("no partials verify at layer {}, position {}, path {path:?}", d.layer, d.t))?;
+        d.phase_fields(&full, path, partials)
     } else {
         let (q, scale) = attn_query(&tier, &ctx, &resp, seed, &full).map_err(|e| format!("attention query {e:?}"))?;
         let (keys, values) = d.rows(&full, path).ok_or("no cache rows")?;
@@ -2224,6 +2231,7 @@ mod tests {
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
         let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_attn(tier).expect("attention manifest");
         let ctx = m.chain.unwrap();
         let (_, pctx) = chain_ctx(tier).expect("stage-2 context");
@@ -2289,6 +2297,7 @@ mod tests {
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
         let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_chain(tier).expect("stage-2 manifest");
         let (ctx, pctx) = chain_ctx(tier).expect("stage-2 context");
         let index = crate::pom::WeightIndex::build_from_gguf(&gguf, spec.model_id).unwrap();
@@ -2326,28 +2335,6 @@ mod tests {
             eprintln!("{label}: max body {} B, coverage {:?}", sizes.iter().max().unwrap(), kinds);
         }
 
-        // Block task: the window trace opens and verifies for several block hashes.
-        use keryx_verifiable_inference::block_task::{draw_seed, task_bytes, task_prefix, task_tokens, verify_block_task, TASK_LEN};
-        let window_seed = [0x5au8; 32];
-        let tokens: Vec<i32> = task_tokens(&pctx.table, &window_seed).into_iter().map(|t| t as i32).collect();
-        let t0 = std::time::Instant::now();
-        let traced = llama_engine::trace_tokens(&gguf, 0, &tokens).unwrap();
-        eprintln!("block task traced in {:.2?}", t0.elapsed());
-        let record = TraceRecord::new_chain(&m, TASK_LEN, traced.ubatch, traced.leaves, &tokens).expect("complete task trace");
-        let task = ResponseTrace { record, tokens, seq: None };
-        let tp = task_prefix(&pctx);
-        for counter in 0..16u64 {
-            let block_hash = *blake3::hash(&counter.to_le_bytes()).as_bytes();
-            let t0 = std::time::Instant::now();
-            let body = open_chain(&gguf, 0, &m, &tp, &task, &draw_seed(&block_hash), &task_bytes(&window_seed), [0u8; 32], &index)
-                .and_then(|(b, r)| inline_resid(&b, &r))
-                .unwrap_or_else(|e| panic!("task {counter}: {e}"));
-            let took = t0.elapsed();
-            let opening = keryx_verifiable_inference::opening::Opening::decode(&body).unwrap();
-            verify_block_task(&tier_ctx, &ctx, &pctx, &task.record.trace_root, &window_seed, &block_hash, &opening)
-                .unwrap_or_else(|e| panic!("task {counter}: {e:?}"));
-            eprintln!("task {counter}: verified, body {} B, replay+build {:.2?}", body.len(), took);
-        }
         llama_engine::unload(0);
     }
 

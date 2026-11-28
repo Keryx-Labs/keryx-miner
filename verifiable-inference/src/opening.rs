@@ -245,6 +245,34 @@ pub enum ResidAdd {
     Normed { y: LeafBytes, norm: (EntryOpening, ChunkRange) },
     Moe(Box<MoeAdd>),
     Hc(Box<HcAdd>),
+    /// The routed experts of a split FFN layer, whose scaled sum is committed on its own leaf.
+    SplitMoe(Box<SplitMoe>),
+    /// The two normed halves of a split FFN layer and its output norm.
+    SplitOut(Box<SplitOut>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitMoe {
+    pub scores: LeafBytes,
+    pub ids: ExpertIds,
+    pub slots: Vec<LeafChunk>,
+    pub router_row: (EntryOpening, ChunkRange),
+    /// The whole attention residual of the layer and the whole router norm.
+    pub resid: LeafBytes,
+    pub norm: (EntryOpening, ChunkRange),
+    /// The whole per-expert output scales.
+    pub exp_scale: (EntryOpening, ChunkRange),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitOut {
+    /// The whole dense FFN output and the whole routed sum.
+    pub mlp: LeafBytes,
+    pub moe: LeafBytes,
+    /// Their whole norms, and the output norm on the chunk.
+    pub mlp_norm: (EntryOpening, ChunkRange),
+    pub moe_norm: (EntryOpening, ChunkRange),
+    pub norm: (EntryOpening, ChunkRange),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -670,6 +698,28 @@ impl W {
                 }
                 self.weights(weight);
             }
+            ResidAdd::SplitMoe(m) => {
+                self.u8(7);
+                self.leaf_bytes(&m.scores);
+                self.bytes32(&m.ids.chunk);
+                self.hashes(&m.ids.chunk_path);
+                self.u8(m.slots.len() as u8);
+                for c in &m.slots {
+                    self.leaf_chunk(c);
+                }
+                self.weights(&m.router_row);
+                self.leaf_bytes(&m.resid);
+                self.weights(&m.norm);
+                self.weights(&m.exp_scale);
+            }
+            ResidAdd::SplitOut(o) => {
+                self.u8(8);
+                self.leaf_bytes(&o.mlp);
+                self.leaf_bytes(&o.moe);
+                self.weights(&o.mlp_norm);
+                self.weights(&o.moe_norm);
+                self.weights(&o.norm);
+            }
             ResidAdd::LoopMoe(m) => {
                 self.u8(6);
                 self.leaf_bytes(&m.scores);
@@ -876,6 +926,28 @@ impl R<'_> {
                 let slots = (0..n).map(|_| self.leaf_chunk()).collect::<Option<Vec<_>>>()?;
                 ResidAdd::LoopMoe(Box::new(HcMoe { scores, bias, ids, slots, router_row: self.weights()?, gate: self.entry()?, x: self.leaf_bytes()? }))
             }
+            7 => {
+                let scores = self.leaf_bytes()?;
+                let ids = ExpertIds { chunk: self.bytes32()?, chunk_path: self.hashes()? };
+                let n = self.u8()? as usize;
+                let slots = (0..n).map(|_| self.leaf_chunk()).collect::<Option<Vec<_>>>()?;
+                ResidAdd::SplitMoe(Box::new(SplitMoe {
+                    scores,
+                    ids,
+                    slots,
+                    router_row: self.weights()?,
+                    resid: self.leaf_bytes()?,
+                    norm: self.weights()?,
+                    exp_scale: self.weights()?,
+                }))
+            }
+            8 => ResidAdd::SplitOut(Box::new(SplitOut {
+                mlp: self.leaf_bytes()?,
+                moe: self.leaf_bytes()?,
+                mlp_norm: self.weights()?,
+                moe_norm: self.weights()?,
+                norm: self.weights()?,
+            })),
             _ => return None,
         };
         Some(ResidPoint { n_ubatch, tok, pos_path, meta_path, layer, product, dst, src, add })
@@ -1835,6 +1907,26 @@ mod resid_opening_tests {
             }));
             let o = ResidOpening { response_txid: [1; 32], roots: None, resid: p, feed: feed.clone(), expert: None };
             assert_eq!(ResidOpening::decode(&o.encode()), Some(o));
+        }
+        let lb = |s: u8| LeafBytes { bytes: vec![s; 4096], leaf_path: vec![[s; 32]; 9] };
+        let split = [
+            ResidAdd::SplitMoe(Box::new(SplitMoe {
+                scores: lb(1),
+                ids: ExpertIds { chunk: vec![3; 32], chunk_path: vec![[3; 32]; 2] },
+                slots: vec![chunk(4, 1024), chunk(5, 1024)],
+                router_row: w(7),
+                resid: lb(8),
+                norm: w(9),
+                exp_scale: w(10),
+            })),
+            ResidAdd::SplitOut(Box::new(SplitOut { mlp: lb(2), moe: lb(3), mlp_norm: w(4), moe_norm: w(5), norm: w(6) })),
+        ];
+        for add in split {
+            let p = ResidPoint { add, src: ResidSrc::None, ..point() };
+            let o = ResidOpening { response_txid: [1; 32], roots: None, resid: p, feed: FeedRow::default(), expert: None };
+            let b = o.encode();
+            assert_eq!(ResidOpening::decode(&b), Some(o));
+            assert!(ResidOpening::decode(&b[..b.len() - 1]).is_none());
         }
     }
 
