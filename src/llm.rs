@@ -2287,6 +2287,42 @@ mod tests {
         }
     }
 
+    /// The decision self-check of a decision model, without then with the attention rule.
+    /// `KERYX_TEST_MODEL_GPU0=<gguf> cargo test --release -- --ignored decision_self_check_on_gpu --nocapture`
+    #[test]
+    #[ignore]
+    fn decision_self_check_on_gpu() {
+        use crate::llama_engine;
+        std::env::set_var("GGML_CUDA_DISABLE_GRAPHS", "1");
+        std::env::set_var("LLAMA_ATTN_ROT_DISABLE", "1");
+        use crate::trace::{decision_ctx, TierManifest};
+        let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
+        let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
+        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
+        let dctx = decision_ctx(tier).expect("decision model");
+        llama_engine::ensure_loaded(&gguf, 0).unwrap();
+        // one rule per process: KERYX_TEST_ATTN=1 for the attention rule
+        let only = std::env::var("KERYX_TEST_ATTN").ok().map(|v| v == "1");
+        for attention in [false, true].into_iter().filter(|a| only.is_none_or(|o| o == *a)) {
+            let raw = if attention { TierManifest::raw_attn(tier) } else { TierManifest::raw_chain(tier) }.unwrap();
+            llama_engine::trace_configure(&gguf, 0, raw).unwrap();
+            match (attention, TierManifest::for_attn(tier)) {
+                (true, Some(m)) => {
+                    let c = m.chain.unwrap();
+                    llama_engine::seq_configure(&gguf, 0, &m.seq_layers(), c.n_attn, c.n_recur, c.seq_heads, m.seq_interval()).unwrap();
+                }
+                _ => {
+                    llama_engine::seq_configure(&gguf, 0, &[], 0, 0, 0, 0).unwrap();
+                }
+            }
+            let t0 = std::time::Instant::now();
+            decision_self_check(spec, &gguf, 0, tier, attention, dctx).unwrap_or_else(|e| panic!("attention {attention}: {e}"));
+            eprintln!("decision self-check passed (attention {attention}) in {:.2?}", t0.elapsed());
+        }
+        llama_engine::unload(0);
+    }
+
     /// Stage-2 traces of a real model open and verify as the node would, over many seeds.
     /// `KERYX_TEST_MODEL_GPU0=<gguf> cargo test --release -- --ignored stage2_openings_verify --nocapture`
     #[test]
