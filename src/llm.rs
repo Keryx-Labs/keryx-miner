@@ -366,7 +366,7 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
         // Qwen3 family — ChatML + a pre-filled empty think block so the visible answer starts
         // immediately (an open think block would eat the whole max_tokens budget). This is the
         // `enable_thinking = false` branch of their embedded template, verbatim.
-        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" | "minicpm-v-4.7-35b" | "qwen3.8-27b-turbo" => format!(
+        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" | "qwen3.8-27b-turbo" => format!(
             "<|im_start|>system\n{}<|im_end|>\n\
              <|im_start|>user\n{}<|im_end|>\n\
              <|im_start|>assistant\n<think>\n\n</think>\n\n",
@@ -395,7 +395,7 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
              <|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-31b" | "gemma-4-26b-a4b" => format!(
+        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" => format!(
             "<|turn>system\n{}<turn|>\n\
              <|turn>user\n{}<turn|>\n\
              <|turn>model\n<|channel>thought\n<channel|>",
@@ -425,7 +425,7 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
             "[gMASK]<sop><|user|>\nRequest id:".to_string(),
             format!("\n{}\n\n{}\n<|assistant|>\n", SYSTEM_PROMPT_NEXT, prompt),
         ),
-        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" | "minicpm-v-4.7-35b" | "qwen3.8-27b-turbo" => (
+        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" | "qwen3.8-27b-turbo" => (
             "<|im_start|>system\nRequest id:".to_string(),
             format!(
                 "\n{}<|im_end|>\n\
@@ -446,7 +446,7 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-31b" | "gemma-4-26b-a4b" => (
+        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" => (
             "<|turn>system\nRequest id:".to_string(),
             format!(
                 "\n{}<turn|>\n\
