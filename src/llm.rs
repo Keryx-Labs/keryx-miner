@@ -382,6 +382,11 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
             "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>{}<|user|>{}<|assistant|><think></think>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
+        // Ling 3.2 (Bailing V3): thinking off in the system turn, the empty think block opens the answer.
+        "ling-3.2-air" => format!(
+            "<role>SYSTEM</role>{}\ndetailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>",
+            SYSTEM_PROMPT_NEXT, prompt
+        ),
         // DeepSeek V4.1 chat mode: the template emits BOS itself and closes thinking with `</think>`.
         "deepseek-v4.1-flash" => format!(
             "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>{}<｜Assistant｜></think>",
@@ -431,6 +436,13 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
                 "\n{}<|im_end|>\n\
                  <|im_start|>user\n{}<|im_end|>\n\
                  <|im_start|>assistant\n<think>\n\n</think>\n\n",
+                SYSTEM_PROMPT_NEXT, prompt
+            ),
+        ),
+        "ling-3.2-air" => (
+            "<role>SYSTEM</role>Request id:".to_string(),
+            format!(
+                "\n{}\ndetailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>",
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),

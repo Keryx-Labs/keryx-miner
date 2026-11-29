@@ -4,7 +4,7 @@ use log::LevelFilter;
 use crate::Error;
 
 #[derive(Parser, Debug)]
-#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: Gemma-4-26B-A4B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model\n  (default)    Gemma-4-26B-A4B-abliterated (IQ4_XS) — 16GB+ VRAM\n  --high       Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM\n  --ultra      GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --very-ultra DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
+#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: Gemma-4-26B-A4B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model\n  (default)    Gemma-4-26B-A4B-abliterated (IQ4_XS) — 16GB+ VRAM\n  --high       Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM\n  --ultra      Ling-3.2-air (IQ4_XS) — 80GB+ VRAM\n  --very-ultra GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --max        DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
 pub struct Opt {
     // ── Inference ─────────────────────────────────────────────────────
 
@@ -12,7 +12,7 @@ pub struct Opt {
         long = "very-light",
         help = "Model tier 0: Kev-4B (Q8_0) — 8GB+ VRAM, decision model",
         help_heading = "Inference",
-        conflicts_with_all = &["light", "high", "very-high", "ultra", "very-ultra"]
+        conflicts_with_all = &["light", "high", "very-high", "ultra", "very-ultra", "max"]
     )]
     pub very_light: bool,
 
@@ -20,7 +20,7 @@ pub struct Opt {
         long = "light",
         help = "Model tier 1: GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model",
         help_heading = "Inference",
-        conflicts_with_all = &["very-light", "high", "very-high", "ultra", "very-ultra"]
+        conflicts_with_all = &["very-light", "high", "very-high", "ultra", "very-ultra", "max"]
     )]
     pub light: bool,
 
@@ -28,7 +28,7 @@ pub struct Opt {
         long = "high",
         help = "Model tier 3: Inkling-2-Mini (Q5_K) — 24GB+ VRAM",
         help_heading = "Inference",
-        conflicts_with_all = &["very-light", "light", "very-high", "ultra", "very-ultra"]
+        conflicts_with_all = &["very-light", "light", "very-high", "ultra", "very-ultra", "max"]
     )]
     pub high: bool,
 
@@ -36,25 +36,33 @@ pub struct Opt {
         long = "very-high",
         help = "Model tier 4: Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM",
         help_heading = "Inference",
-        conflicts_with_all = &["very-light", "light", "high", "ultra", "very-ultra"]
+        conflicts_with_all = &["very-light", "light", "high", "ultra", "very-ultra", "max"]
     )]
     pub very_high: bool,
 
     #[clap(
         long = "ultra",
-        help = "Model tier 5: GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM",
+        help = "Model tier 5: Ling-3.2-air (IQ4_XS) — 80GB+ VRAM",
         help_heading = "Inference",
-        conflicts_with_all = &["very-light", "light", "high", "very-high", "very-ultra"]
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "very-ultra", "max"]
     )]
     pub ultra: bool,
 
     #[clap(
         long = "very-ultra",
-        help = "Model tier 6: DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM",
+        help = "Model tier 6: GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM",
         help_heading = "Inference",
-        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra"]
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra", "max"]
     )]
     pub very_ultra: bool,
+
+    #[clap(
+        long = "max",
+        help = "Model tier 7: DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM",
+        help_heading = "Inference",
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra", "very-ultra"]
+    )]
+    pub max: bool,
 
     #[clap(
         long = "force-model",
@@ -288,8 +296,9 @@ mod tests {
     fn datacenter_tier_flags() {
         assert!(Opt::try_parse_from(["keryx-miner", "--ultra"]).unwrap().ultra);
         assert!(Opt::try_parse_from(["keryx-miner", "--very-ultra"]).unwrap().very_ultra);
+        assert!(Opt::try_parse_from(["keryx-miner", "--max"]).unwrap().max);
         assert!(Opt::try_parse_from(["keryx-miner", "--ultra", "--very-ultra"]).is_err());
-        assert!(Opt::try_parse_from(["keryx-miner", "--max"]).is_err());
+        assert!(Opt::try_parse_from(["keryx-miner", "--very-ultra", "--max"]).is_err());
     }
 
     #[cfg(feature = "block-celebration")]

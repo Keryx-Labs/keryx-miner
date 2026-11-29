@@ -80,7 +80,8 @@ fn attn_layer<'a>(
     if mla {
         let (nh, r) = (a.n_head as usize, a.mla_rank as usize);
         let rope = hd.checked_sub(r).filter(|_| r.is_multiple_of(32) && nh > 0).ok_or("latent rank")?;
-        if a.n_head_kv != 1 || a.n_rot != 0 || a.swa_window != 0 || a.gated != 0 || a.v_norm != 0 || a.q_norm != none || a.rope_freqs != none {
+        let rope_ok = a.n_rot == 0 || (a.n_rot as usize == rope && matches!(a.rope_kind, crate::attn::ROPE_NORM | crate::attn::ROPE_NEOX));
+        if a.n_head_kv != 1 || !rope_ok || a.swa_window != 0 || a.gated != 0 || a.v_norm != 0 || a.q_norm != none || a.rope_freqs != none {
             return Err("latent attention shape".into());
         }
         if a.v != none || a.k_norm == none || a.absorb == none {

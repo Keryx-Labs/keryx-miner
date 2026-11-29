@@ -147,6 +147,8 @@ pub enum LinkOpening {
     Norm { src: LeafBytes, norm: (EntryOpening, ChunkRange) },
     Token { embd: (EntryOpening, ChunkRange), norm: (EntryOpening, ChunkRange) },
     Source { src: EntryOpening, y: LeafChunk, ids: Option<ExpertIds> },
+    /// A chunk of a per-head source output and the whole output of its per-head gate.
+    Gated { src: EntryOpening, y: LeafChunk, gate: LeafChunk },
     /// The whole residual streams a mix product reads, or the token embedding at layer 0.
     HcIn { layer: EntryOpening, src: HcSource },
     /// The streams, the mix output and the mix weights the first product of a half reads.
@@ -539,6 +541,12 @@ impl W {
                     None => self.u8(0),
                 }
             }
+            LinkOpening::Gated { src, y, gate } => {
+                self.u8(8);
+                self.entry(src);
+                self.leaf_chunk(y);
+                self.leaf_chunk(gate);
+            }
             LinkOpening::HcIn { layer, src } => {
                 self.u8(4);
                 self.entry(layer);
@@ -814,6 +822,7 @@ impl R<'_> {
                 },
             },
             4 => LinkOpening::HcIn { layer: self.entry()?, src: self.hc_source()? },
+            8 => LinkOpening::Gated { src: self.entry()?, y: self.leaf_chunk()?, gate: self.leaf_chunk()? },
             5 => LinkOpening::HcPre { layer: self.entry()?, src: self.hc_source()?, mixes: self.leaf_bytes()?, base: self.weights()?, norm: self.weights()? },
             6 => {
                 let layer = self.entry()?;

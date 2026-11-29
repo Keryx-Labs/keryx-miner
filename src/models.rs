@@ -35,6 +35,8 @@ pub enum ModelFormat {
     GgufDeepseek41,
     /// GGUF quantized — Inkling 2 looped block-residual architecture. llama-served.
     GgufInkling2Loop,
+    /// GGUF quantized — Bailing MoE 3 hybrid KDA + MLA architecture. llama-served.
+    GgufBailingMoe3,
 }
 
 #[derive(Clone)]
@@ -284,7 +286,26 @@ pub const QWEN3_8_27B_TURBO: ModelSpec = ModelSpec {
     ctx_cap: 32_768,
 };
 
-/// H18 tier-5 model — GLM-5.3-Flash Uncensored IQ2_XXS (BoldingBuilds GGUF), BF16 and `indexer.proj` as Q8_0.
+/// H18 tier-5 model — Ling-3.2-air abliterated IQ4_XS (mrfakename GGUF), F32 products as Q8_0.
+/// `model_id` MUST equal the node's `LING_3_2_AIR_MODEL_ID`.
+pub const LING_3_2_AIR: ModelSpec = ModelSpec {
+    name: "ling-3.2-air",
+    model_id: [
+        0x0c, 0x7f, 0xe5, 0x29, 0x5e, 0xcd, 0x0b, 0x8d,
+        0x03, 0x59, 0x6d, 0x87, 0x92, 0x13, 0xa7, 0x3a,
+        0x7f, 0x64, 0x7c, 0x8c, 0x5f, 0xda, 0xee, 0x59,
+        0x3e, 0x84, 0xcb, 0xa4, 0xc5, 0xd9, 0xee, 0x1f,
+    ],
+    format: ModelFormat::GgufBailingMoe3,
+    tokenizer_cid: "",
+    weight_cids: &["QmPBSiJvWZazvGVLLd2AFBHzsak8FUp7S9b5t3xZgyeG4n"],
+    dir_name: "Ling-3.2-air",
+    min_vram_mb: 76_000,
+    ctx_floor: 32_768,
+    ctx_cap: 32_768,
+};
+
+/// H18 tier-6 model — GLM-5.3-Flash Uncensored IQ2_XXS (BoldingBuilds GGUF), BF16 and `indexer.proj` as Q8_0.
 /// `model_id` MUST equal the node's `GLM_5_3_FLASH_MODEL_ID`.
 pub const GLM_5_3_FLASH: ModelSpec = ModelSpec {
     name: "glm-5.3-flash",
@@ -352,10 +373,10 @@ pub fn companion(spec: &ModelSpec) -> Option<Companion> {
 }
 
 /// H18 models by tier. Mirror of the node's `POM_TIERS_H18`.
-pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B, &INKLING_2_MINI, &QWEN3_8_27B_TURBO, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
+pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B, &INKLING_2_MINI, &QWEN3_8_27B_TURBO, &LING_3_2_AIR, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
 
 /// Number of tiers of the H18 lineup. MUST equal the node's `H18_TIER_COUNT`.
-pub const H18_TIER_COUNT: usize = 7;
+pub const H18_TIER_COUNT: usize = 8;
 
 /// Whether `model_id` is a decision model. MUST equal the node's `DECISION_MODELS_H18`.
 pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
@@ -409,8 +430,10 @@ pub enum Tier {
     Default,
     High,
     VeryHigh,
-    /// 96 GB class, from the H18 gate.
+    /// 80 GB class, from the H18 gate.
     Ultra,
+    /// 96 GB class, from the H18 gate.
+    VeryUltra,
     /// 141 GB class, from the H18 gate.
     Max,
 }
@@ -441,7 +464,8 @@ pub fn tier_from_index(index: u8) -> Option<Tier> {
         3 => Tier::High,
         4 => Tier::VeryHigh,
         5 => Tier::Ultra,
-        6 => Tier::Max,
+        6 => Tier::VeryUltra,
+        7 => Tier::Max,
         _ => return None,
     })
 }
@@ -466,7 +490,7 @@ pub fn pom_model_for_tier(daa: u64, tier: Tier) -> Option<&'static ModelSpec> {
         Tier::High if daa >= crate::pom::private_inference_activation_daa() => &QWEN3_8_27B,
         Tier::High => &QWEN3_6_27B,
         Tier::VeryHigh => &KIMI_LINEAR_48B,
-        Tier::Ultra | Tier::Max => return None,
+        Tier::Ultra | Tier::VeryUltra | Tier::Max => return None,
     })
 }
 
@@ -532,6 +556,7 @@ pub const REGISTRY: &[&ModelSpec] = &[
     &GEMMA_4_26B_A4B,
     &INKLING_2_MINI,
     &QWEN3_8_27B_TURBO,
+    &LING_3_2_AIR,
     &GLM_5_3_FLASH,
     &DEEPSEEK_V4_1_FLASH,
 ];
@@ -573,8 +598,10 @@ mod tests {
         assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, GEMMA_4_26B_A4B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, INKLING_2_MINI.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryHigh).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, GLM_5_3_FLASH.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, LING_3_2_AIR.model_id);
         assert!(pom_model_for_tier(daa - 1, Tier::Ultra).is_none());
+        assert_eq!(pom_model_for_tier(daa, Tier::VeryUltra).unwrap().model_id, GLM_5_3_FLASH.model_id);
+        assert!(pom_model_for_tier(daa - 1, Tier::VeryUltra).is_none());
         assert_eq!(pom_model_for_tier(daa, Tier::Max).unwrap().model_id, DEEPSEEK_V4_1_FLASH.model_id);
         assert!(pom_model_for_tier(daa - 1, Tier::Max).is_none());
         for old in [&QWEN3_5_9B_ABLITERATED, &GLM_4_9B_0414, &GEMMA_4_12B_ABLITERATED, &QWEN3_8_27B, &KIMI_LINEAR_48B] {

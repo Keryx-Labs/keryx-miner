@@ -2,7 +2,7 @@
 
 use crate::chain::{ChainCtx, block_outliers, chunk_leaf, f32_weights, f32s, shape_any};
 use crate::draw;
-use crate::manifest::{self, Chain, RECUR_KDA_BOUNDED};
+use crate::manifest::{self, Chain, RECUR_KDA_BOUNDED, RECUR_KDA_BOUNDED_POS};
 use crate::merkle::{B3_CHUNK, Hash, b3_fold, b3_verify};
 use crate::opening::{LeafChunk, RecurOpening};
 use crate::prefix::THRESHOLD;
@@ -238,6 +238,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     let x = |i: usize| dy[i] as f64 + if dt_in { dt[i] as f64 } else { 0.0 };
     let g: Vec<f64> = match r.kind {
         RECUR_KDA_BOUNDED => (0..gw).map(|i| manifest::KDA_GATE_LOWER_BOUND * sigmoid(-(x(i) * a[0] as f64))).collect(),
+        RECUR_KDA_BOUNDED_POS => (0..gw).map(|i| manifest::KDA_GATE_LOWER_BOUND * sigmoid(x(i) * a[0] as f64)).collect(),
         _ => (0..gw).map(|i| a[0] as f64 * softplus(x(i))).collect(),
     };
     if !all_close(&g, &rec.g) {

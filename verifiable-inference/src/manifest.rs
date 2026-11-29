@@ -64,6 +64,9 @@ pub const LINK_LOOP_CTRL: u8 = 25;
 /// Head input of a block-residual model: the mix of the last blocks and the last layer output
 /// with the output query `src`, normed.
 pub const LINK_MIX_HEAD: u8 = 26;
+/// Input `y[h * d + j] * sigmoid(g[h])`: `y` the output of the per-head product `src` (`d` rows per
+/// head), `g` the output of the gate product `norm` (one value per head), at the same position.
+pub const LINK_HEAD_GATED: u8 = 27;
 
 const TAG_NONE: u8 = 0;
 const TAG_PRODUCT: u8 = 1;
@@ -107,6 +110,19 @@ pub const GATING_SQRT_SOFTPLUS: u32 = 4;
 /// Softmax gating; the router reads the attention residual normed with the layer's router norm,
 /// scaled by `1 / sqrt(dim)`.
 pub const GATING_SOFTMAX_UNIT: u32 = 5;
+/// Bits of `MoeLinks::gating` holding the gating function; above them, the expert group count
+/// (bits 16-23) and the groups kept per token (bits 24-31), 0 = no groups.
+pub const GATING_FUNC_MASK: u32 = 0xffff;
+
+/// `gating` with routing limited to the best `n_used` of `n_groups` expert groups.
+pub const fn gating_with_groups(gating: u32, n_groups: u32, n_used: u32) -> u32 {
+    (gating & GATING_FUNC_MASK) | (n_groups & 0xff) << 16 | (n_used & 0xff) << 24
+}
+
+/// Expert groups and groups kept per token of `gating`.
+pub const fn gating_groups(gating: u32) -> (u32, u32) {
+    ((gating >> 16) & 0xff, gating >> 24)
+}
 const TAG_SPLIT_FFN: u8 = 22;
 /// Fields of a split FFN descriptor.
 pub const SPLIT_FFN_FIELDS: usize = 3;
@@ -618,7 +634,8 @@ pub struct MoeLinks {
     /// F32 gate of the shared expert, whose output is scaled by its sigmoid; `NONE` = ungated.
     pub shexp_gate: u32,
     /// Expert gating function: 0 as the bias implies (sigmoid with a selection bias, softmax
-    /// without), `GATING_SQRT_SOFTPLUS` or `GATING_SOFTMAX_UNIT` otherwise.
+    /// without), `GATING_SQRT_SOFTPLUS` or `GATING_SOFTMAX_UNIT` otherwise; expert groups above
+    /// `GATING_FUNC_MASK`.
     pub gating: u32,
 }
 
@@ -684,16 +701,18 @@ pub const RECUR_KDA: u32 = 1;
 /// [`RECUR_KDA`] with the decay bounded below: `KDA_GATE_LOWER_BOUND * sigmoid(-a x)` instead of
 /// `a * softplus(x)`.
 pub const RECUR_KDA_BOUNDED: u32 = 2;
+/// [`RECUR_KDA_BOUNDED`] with a positive decay scale: `KDA_GATE_LOWER_BOUND * sigmoid(a x)`.
+pub const RECUR_KDA_BOUNDED_POS: u32 = 3;
 pub const KDA_GATE_LOWER_BOUND: f64 = -5.0;
 
 /// Whether a recurrent kind is known.
 pub fn recur_kind_known(kind: u32) -> bool {
-    matches!(kind, RECUR_GDA | RECUR_KDA | RECUR_KDA_BOUNDED)
+    matches!(kind, RECUR_GDA | RECUR_KDA | RECUR_KDA_BOUNDED | RECUR_KDA_BOUNDED_POS)
 }
 
 /// Whether a recurrent kind decays per key dimension, not per head.
 pub fn per_key_decay(kind: u32) -> bool {
-    matches!(kind, RECUR_KDA | RECUR_KDA_BOUNDED)
+    matches!(kind, RECUR_KDA | RECUR_KDA_BOUNDED | RECUR_KDA_BOUNDED_POS)
 }
 
 /// Recurrent layer: inputs of the per-head delta rule and its gated output.
@@ -847,9 +866,13 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
         }
         Some(&TAG_GATING) => {
             let g = u32a(1)?;
+            let (f, (ng, nu)) = (g & GATING_FUNC_MASK, gating_groups(g));
+            let groups_ok = (ng == 0 && nu == 0) || (ng >= 2 && (1..ng).contains(&nu));
             match parse_chain(b.get(5..)?)? {
                 (Chain::Layer(l), len)
-                    if (g == GATING_SQRT_SOFTPLUS || (g == GATING_SOFTMAX_UNIT && l.moe.is_some_and(|m| m.probs_bias == NONE)))
+                    if g != 0
+                        && groups_ok
+                        && (f == 0 || f == GATING_SQRT_SOFTPLUS || (f == GATING_SOFTMAX_UNIT && l.moe.is_some_and(|m| m.probs_bias == NONE)))
                         && l.moe.is_some_and(|m| m.gating == 0) =>
                 {
                     Some((Chain::Layer(LayerLinks { moe: l.moe.map(|m| MoeLinks { gating: g, ..m }), ..l }), 5 + len))
@@ -1210,6 +1233,20 @@ mod tests {
         }
         assert_eq!(loop_slot(0).ffn_blocks(), vec![STATE_EMBD, 5]);
         assert_eq!(LoopLinks { block_start: 1, ..loop_slot(0) }.ffn_blocks(), vec![STATE_EMBD, 5, 6]);
+    }
+
+    #[test]
+    fn grouped_gating_round_trips() {
+        let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 2.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: gating_with_groups(0, 8, 4) };
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let b = chain_bytes(&l);
+        assert_eq!(b[0], TAG_GATING);
+        assert_eq!(parse_chain(&b), Some((l, b.len())));
+        assert_eq!(gating_groups(moe.gating), (8, 4));
+        for bad in [gating_with_groups(0, 8, 8), gating_with_groups(0, 8, 0), gating_with_groups(0, 1, 0), gating_with_groups(9, 8, 4)] {
+            let l = Chain::Layer(LayerLinks { moe: Some(MoeLinks { gating: bad, ..moe }), ..match l { Chain::Layer(x) => x, _ => unreachable!() } });
+            assert!(parse_chain(&chain_bytes(&l)).is_none(), "{bad:#x}");
+        }
     }
 
     #[test]

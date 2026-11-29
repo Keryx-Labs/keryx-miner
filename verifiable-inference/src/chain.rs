@@ -677,6 +677,26 @@ pub fn verify_chain_point_half(
             let h = leaf_chunk(&o.pos_root, &shape, 2 * pl.src as u64 + 1, y, total, c)?;
             glu_link(&p.x, o.layout, k as usize, (c * B3_CHUNK as u64 / 128) as usize, &h)?;
         }
+        (manifest::LINK_HEAD_GATED, LinkOpening::Gated { src, y, gate }) if o.input.n_exp == 1 => {
+            let se = open_entry(tier, src, pl.src as u64)?;
+            let n_head = se.n_exp as u64;
+            if se.role != manifest::ROLE_HEADS || se.glu_form != manifest::FORM_NONE || n_head < 2 || se.m * n_head != k || pl.norm == manifest::NONE {
+                return Err(Fail::Manifest);
+            }
+            let c = link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)? / CHUNK_BLOCKS;
+            let h = leaf_chunk(&o.pos_root, &shape, 2 * pl.src as u64 + 1, y, 4 * k, c)?;
+            let g = leaf_chunk(&o.pos_root, &shape, 2 * pl.norm as u64 + 1, gate, 4 * n_head, 0)?;
+            if g.len() != n_head as usize {
+                return Err(Fail::Shape);
+            }
+            let base = c * (B3_CHUNK / 4) as u64;
+            let gated: Vec<f32> = h
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| (v as f64 / (1.0 + libm::exp(-(g[((base + j as u64) / se.m) as usize] as f64)))) as f32)
+                .collect();
+            glu_link(&p.x, o.layout, k as usize, (c * B3_CHUNK as u64 / 128) as usize, &gated)?;
+        }
         (manifest::LINK_HEAD_SLICE, LinkOpening::Source { src, y, ids: None }) if o.input.role == manifest::ROLE_HEADS => {
             let se = open_entry(tier, src, pl.src as u64)?;
             let n_head = o.input.n_exp as u64;
@@ -957,12 +977,14 @@ pub fn route_weights(scores: &[f32], bias: Option<&[f32]>, ids: &[u32], w_scale:
     route_weights_gated(scores, bias, ids, w_scale, 0)
 }
 
-/// `route_weights` under the expert gating function `gating` (`MoeLinks::gating`).
+/// `route_weights` under the expert gating function `gating` (`MoeLinks::gating`), with its
+/// expert groups: a group scores the sum of its two best selection scores, and the experts come
+/// from the best groups only.
 pub fn route_weights_gated(scores: &[f32], bias: Option<&[f32]>, ids: &[u32], w_scale: f64, gating: u32) -> Option<Vec<f64>> {
     if bias.is_some_and(|b| b.len() != scores.len()) || ids.is_empty() || ids.len() > scores.len() {
         return None;
     }
-    let p: Vec<f64> = match (gating, bias) {
+    let p: Vec<f64> = match (gating & manifest::GATING_FUNC_MASK, bias) {
         (manifest::GATING_SQRT_SOFTPLUS, _) => scores
             .iter()
             .map(|&x| {
@@ -996,12 +1018,46 @@ pub fn route_weights_gated(scores: &[f32], bias: Option<&[f32]>, ids: &[u32], w_
         chosen[i] = true;
         prev = sel[i];
     }
+    // groups the experts may come from, and the groups whose experts bound the chosen ones
+    let (may, bound) = route_groups(&sel, ids, gating)?;
     let floor = ids.iter().map(|&i| sel[i as usize]).fold(f64::INFINITY, f64::min);
-    if sel.iter().enumerate().any(|(i, &v)| !chosen[i] && v > floor + EPS_ROUTE) {
+    if sel.iter().enumerate().any(|(i, &v)| !chosen[i] && bound[i] && v > floor + EPS_ROUTE) || ids.iter().any(|&i| !may[i as usize]) {
         return None;
     }
     let sum = ids.iter().map(|&i| p[i as usize]).sum::<f64>().max(ROUTE_SUM_FLOOR);
     Some(ids.iter().map(|&i| p[i as usize] / sum * w_scale).collect())
+}
+
+/// Per expert: whether its group may be among the kept ones, and whether it surely is (or holds a
+/// chosen expert). Without groups every expert is both.
+fn route_groups(sel: &[f64], ids: &[u32], gating: u32) -> Option<(Vec<bool>, Vec<bool>)> {
+    let (ng, nu) = manifest::gating_groups(gating);
+    let n = sel.len();
+    if ng == 0 {
+        return Some((vec![true; n], vec![true; n]));
+    }
+    let (ng, nu) = (ng as usize, nu as usize);
+    if ng < 2 || nu == 0 || nu >= ng || !n.is_multiple_of(ng) || n / ng < 2 {
+        return None;
+    }
+    let per = n / ng;
+    let score: Vec<f64> = (0..ng)
+        .map(|g| {
+            let mut v = sel[g * per..(g + 1) * per].to_vec();
+            v.sort_by(|a, b| b.total_cmp(a));
+            v[0] + v[1]
+        })
+        .collect();
+    let mut sorted = score.clone();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let (kept, first_out) = (sorted[nu - 1], sorted[nu]);
+    let held: Vec<bool> = (0..ng).map(|g| ids.iter().any(|&i| i as usize / per == g)).collect();
+    if held.iter().filter(|&&h| h).count() > nu {
+        return None;
+    }
+    let may = (0..n).map(|i| score[i / per] >= kept - EPS_ROUTE).collect();
+    let bound = (0..n).map(|i| held[i / per] || score[i / per] > first_out + EPS_ROUTE).collect();
+    Some((may, bound))
 }
 
 /// Relative tolerance of the router scores and of the routed sum.
@@ -2059,6 +2115,59 @@ mod tests {
         assert!(worst <= 2.1 + 1e-9 && spare == 32);
     }
 
+    /// The experts of llama.cpp's group-limited routing: groups scored by their two best selection
+    /// scores, the best `n_used` groups kept, then the top `k` experts among them.
+    fn grouped_top(sel: &[f64], ng: usize, nu: usize, k: usize) -> Vec<u32> {
+        let per = sel.len() / ng;
+        let score = |g: usize| {
+            let mut v = sel[g * per..(g + 1) * per].to_vec();
+            v.sort_by(|a, b| b.total_cmp(a));
+            v[0] + v[1]
+        };
+        let mut groups: Vec<usize> = (0..ng).collect();
+        groups.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+        let mut ids: Vec<u32> = (0..sel.len() as u32).filter(|&i| groups[..nu].contains(&(i as usize / per))).collect();
+        ids.sort_by(|&a, &b| sel[b as usize].total_cmp(&sel[a as usize]));
+        ids.truncate(k);
+        ids
+    }
+
+    #[test]
+    fn grouped_routing_keeps_the_best_groups() {
+        // 8 groups of 4: group 0 holds the single best expert but scores low as a group
+        let mut sig = vec![0.05f64; 32];
+        sig[0] = 0.95;
+        for g in 1..8 {
+            sig[4 * g] = 0.4 + 0.03 * g as f64;
+            sig[4 * g + 1] = 0.55 + 0.02 * g as f64;
+        }
+        let scores: Vec<f32> = sig.iter().map(|&p| (p / (1.0 - p)).ln() as f32).collect();
+        let bias = vec![0.0f32; 32];
+        let sel: Vec<f64> = scores.iter().map(|&x| 1.0 / (1.0 + (-(x as f64)).exp())).collect();
+        let gating = manifest::gating_with_groups(0, 8, 4);
+        let grouped = grouped_top(&sel, 8, 4, 4);
+        assert!(!grouped.contains(&0));
+        let w = route_weights_gated(&scores, Some(&bias), &grouped, 2.5, gating).unwrap();
+        assert!((w.iter().sum::<f64>() - 2.5).abs() < 1e-9);
+        // the global top ignores the groups: refused under groups, as the grouped choice is without
+        let mut global: Vec<u32> = (0..32).collect();
+        global.sort_by(|&a, &b| sel[b as usize].total_cmp(&sel[a as usize]));
+        assert!(global[..4].contains(&0));
+        assert!(route_weights_gated(&scores, Some(&bias), &global[..4], 2.5, gating).is_none());
+        assert!(route_weights_gated(&scores, Some(&bias), &grouped, 2.5, 0).is_none());
+        assert!(route_weights_gated(&scores, Some(&bias), &global[..4], 2.5, 0).is_some());
+        // an expert of a dropped group, or experts from more groups than kept, are refused
+        let mut swapped = grouped.clone();
+        swapped[3] = 9;
+        assert!(route_weights_gated(&scores, Some(&bias), &swapped, 2.5, gating).is_none());
+        let spread: Vec<u32> = vec![grouped[0], 4 * 3 + 1, 4 * 2 + 1, 4 * 1 + 1, 4 * 4 + 1];
+        assert!(route_weights_gated(&scores, Some(&bias), &spread, 2.5, gating).is_none());
+        // invalid group counts
+        for g in [manifest::gating_with_groups(0, 8, 8), manifest::gating_with_groups(0, 7, 4), manifest::gating_with_groups(0, 1, 0)] {
+            assert!(route_weights_gated(&scores, Some(&bias), &grouped, 2.5, g).is_none());
+        }
+    }
+
     #[test]
     fn routing_follows_the_top_scores() {
         let scores: Vec<f32> = (0..16).map(|i| ((i * 7) % 16) as f32 * 0.25 - 2.0).collect();
@@ -2431,6 +2540,19 @@ fn gqa_query(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &AttnOpenin
     Ok(prep.query(&shape, &raw, s.t))
 }
 
+/// Whether a latent layer's rotary embedding fits its positional tail of `rope` values: none, or
+/// all of it.
+fn mla_rope_ok(a: &manifest::AttnLinks, rope: usize) -> bool {
+    a.n_rot == 0 || (a.n_rot as usize == rope && matches!(a.rope_kind, crate::attn::ROPE_NORM | crate::attn::ROPE_NEOX))
+}
+
+/// Rotates the positional tail `x[r..]` of a latent head at `pos`.
+fn mla_rope(a: &manifest::AttnLinks, x: &mut [f64], r: usize, pos: u64) {
+    if a.n_rot > 0 {
+        gqa_shape(a).rope(&mut x[r..], pos, None);
+    }
+}
+
 fn mla_query(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &AttnOpening, s: &AttnSite) -> Result<Vec<f64>, Fail> {
     let a = &s.a;
     let (nh, hd, r) = (a.n_head as usize, a.head_dim as usize, a.mla_rank as usize);
@@ -2450,6 +2572,10 @@ fn mla_query(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, op: &AttnOpenin
     if rope > 0 {
         q.extend(head_from_chunks(&root_t, &pshape, q_leaf, &op.q, 4 * qe.m, qh * qh_w + nope, rope)?.iter().map(|&x| x as f64));
     }
+    if !mla_rope_ok(a, rope) {
+        return Err(Fail::Unsupported);
+    }
+    mla_rope(a, &mut q, r, s.t);
     Ok(q)
 }
 
@@ -2842,7 +2968,7 @@ fn mla_phase(
     let (nh, hd, r) = (a.n_head as usize, a.head_dim as usize, a.mla_rank as usize);
     let rope = hd.checked_sub(r).filter(|_| r.is_multiple_of(32)).ok_or(Fail::Manifest)?;
     let none = manifest::NONE;
-    if a.n_head_kv != 1 || a.n_rot != 0 || a.swa_window != 0 || a.gated != 0 || a.v_norm != 0 || a.q_norm != none || a.rope_freqs != none {
+    if a.n_head_kv != 1 || !mla_rope_ok(a, rope) || a.swa_window != 0 || a.gated != 0 || a.v_norm != 0 || a.q_norm != none || a.rope_freqs != none {
         return Err(Fail::Unsupported);
     }
     if a.v != none || a.k_norm == none || a.absorb == none || nh == 0 {
@@ -2907,6 +3033,7 @@ fn mla_phase(
     let kv_a = head_from_chunks(&root_ps, &pshape, 2 * a.k as u64 + 1, &op.anchor_k, 4 * hd as u64, 0, hd)?;
     let mut key: Vec<f64> = kv_a.iter().map(|&x| x as f64).collect();
     crate::attn::rms_norm(&mut key[..r], Some(&k_norm), ctx.eps);
+    mla_rope(a, &mut key, r, ps);
     q8_0_matches(rows[i], &key).then_some(()).ok_or(Fail::Mismatch)
 }
 

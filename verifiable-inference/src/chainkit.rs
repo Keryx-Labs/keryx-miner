@@ -661,7 +661,7 @@ mod tests {
                     LinkOpening::None => 0,
                     LinkOpening::Token { .. } => 1,
                     LinkOpening::Norm { .. } => 2,
-                    LinkOpening::Source { .. } => 3,
+                    LinkOpening::Source { .. } | LinkOpening::Gated { .. } => 3,
                     LinkOpening::HcIn { .. } | LinkOpening::HcPre { .. } | LinkOpening::Engram { .. } | LinkOpening::Mix { .. } => 4,
                 };
                 links[kind] += 1;
@@ -1186,6 +1186,133 @@ mod head_link_tests {
                 }
             }
             assert!(seen);
+        }
+    }
+
+    /// The harness with a per-head gate (rank 2, reading the layer input) between the heads and the
+    /// output projection (rank 3, `LINK_HEAD_GATED`); `apply`: the projection reads the gated heads,
+    /// else the raw heads.
+    fn build_gated(apply: bool) -> H {
+        let none = manifest::NONE;
+        let weights = vec![q8_0_rows(11, NH * STRIDE, 0.0004), q8_0_rows(12, NH * M1, 0.0004), q8_0_rows(14, NH, 0.004), q8_0_rows(13, D, 0.0004)];
+        let mut all = Vec::new();
+        let mut offs = Vec::new();
+        for w in &weights {
+            offs.push(all.len());
+            all.extend_from_slice(w);
+        }
+        let chunk_leaves: Vec<Hash> = all.chunks_exact(32).map(|c| *blake3::hash(c).as_bytes()).collect();
+        let rb = D / 32 * 34;
+        let entry = |name: &str, role: u8, m: usize, n_exp: u32, i: usize, link: u8, norm: u32, src: u32| {
+            let e = Entry {
+                name: name.into(),
+                wtype: quant::Q8_0,
+                k: D as u64,
+                m: m as u64,
+                n_exp,
+                chunk_base: (offs[i] / 32) as u64,
+                n_bytes: weights[i].len() as u64,
+                row_bytes: rb as u32,
+                role,
+                glu_op: 0,
+                glu_form: manifest::FORM_NONE,
+                partner: none,
+                bias: none,
+                chain: Chain::Product(ProductLink { layer: 0, link, norm, src }),
+            };
+            let mut b = serialize(&e);
+            b.extend_from_slice(&manifest::chain_bytes(&e.chain));
+            b
+        };
+        let entries = vec![
+            entry("blk.0.attn_q.weight", manifest::ROLE_PRODUCT, NH * STRIDE, 1, 0, manifest::LINK_NONE, none, none),
+            entry("blk.0.attn_k_b.weight", manifest::ROLE_HEADS, M1, NH as u32, 1, manifest::LINK_HEAD_SLICE, none, 0),
+            entry("blk.0.attn_gate.weight", manifest::ROLE_PRODUCT, NH, 1, 2, manifest::LINK_NONE, none, none),
+            entry("blk.0.attn_output.weight", manifest::ROLE_PRODUCT, D, 1, 3, manifest::LINK_HEAD_GATED, 2, 1),
+        ];
+        let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
+        let tier = TierCtx {
+            r_t: rt_range_proof(&chunk_leaves, 0, 1).0,
+            n_chunks: chunk_leaves.len() as u64,
+            m_t: rt_range_proof(&entry_leaves, 0, 1).0,
+            n_entries: 4,
+            n_products: 4,
+        };
+        let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let x0 = q8_1_row(&(0..D).map(|i| ((i * 7) % 23) as f64 * 0.01 - 0.1).collect::<Vec<_>>());
+        let y0 = dot_rows(&weights[0], 0..NH * STRIDE, &x0);
+        let xs: Vec<Vec<u8>> = (0..NH).map(|h| q8_1_row(&y0[h * STRIDE..h * STRIDE + D].iter().map(|&a| a as f64).collect::<Vec<_>>())).collect();
+        let y1: Vec<f32> = (0..NH).flat_map(|h| dot_rows(&weights[1], h * M1..(h + 1) * M1, &xs[h])).collect();
+        let yg = dot_rows(&weights[2], 0..NH, &x0);
+        let gated: Vec<f64> = y1.iter().enumerate().map(|(j, &v)| v as f64 * if apply { 1.0 / (1.0 + (-(yg[j / M1] as f64)).exp()) } else { 1.0 }).collect();
+        let x3 = q8_1_row(&gated);
+        let y3 = dot_rows(&weights[3], 0..D, &x3);
+        let f = |v: &[f32]| v.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>();
+        let n_leaves = 2 * 4 + 2 + 1;
+        let mut leaves = vec![Vec::new(); n_leaves];
+        leaves[0] = x0.clone();
+        leaves[1] = f(&y0);
+        leaves[2] = xs.concat();
+        leaves[3] = f(&y1);
+        leaves[4] = x0;
+        leaves[5] = f(&yg);
+        leaves[6] = x3;
+        leaves[7] = f(&y3);
+        leaves[n_leaves - 1] = chain::meta(0, 1, 7).to_vec();
+        let hashes: Vec<Hash> = leaves.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
+        let pos = Position { tok: 7, leaves, hashes };
+        let trace_root = b3_root(&[b3_root(&pos.hashes)]);
+        H { offs, chunk_leaves, all, entries, entry_leaves, tier, ctx, pos, trace_root }
+    }
+
+    impl H {
+        /// The output projection point of `seed` of a gated harness, its gate read from leaf `gate_leaf`.
+        fn check_gated(&self, seed: &Hash, gate_leaf: u64) -> Result<(), crate::verify::Fail> {
+            let d = draw::point(seed, 0);
+            let row = (d[2] % D as u64) as usize;
+            let rb = (D / 32 * 34) as u64;
+            let off = self.offs[3] as u64 + row as u64 * rb;
+            let y = &self.pos.leaves[7];
+            let yc = leaf_chunk(&self.pos, 7, (row * 4 / B3_CHUNK) as u64);
+            let p = Point {
+                n_ubatch: 1,
+                pos_path: Vec::new(),
+                meta_path: b3_path(&self.pos.hashes, self.pos.hashes.len() - 1),
+                entry: self.eo(3),
+                partner: None,
+                bias: None,
+                rows: vec![ChunkRange {
+                    first_chunk: off / 32,
+                    chunks: self.all[(off / 32 * 32) as usize..((off + rb - 1) / 32 * 32 + 32) as usize].to_vec(),
+                    proof: rt_range_proof(&self.chunk_leaves, off / 32, (off + rb - 1) / 32 - off / 32 + 1).1,
+                }],
+                x: self.pos.leaves[6].clone(),
+                x_path: b3_path(&self.pos.hashes, 6),
+                y_total_len: y.len() as u32,
+                y_chunk_index: yc.index,
+                y_chunk: yc.chunk,
+                y_chunk_path: yc.chunk_path,
+                y_path: b3_path(&self.pos.hashes, 7),
+            };
+            let block = chain::link_block(seed, 0, &p.x, crate::q8::MMVQ, D as u64).expect("link block") as u64;
+            let link = LinkOpening::Gated { src: self.eo(1), y: leaf_chunk(&self.pos, 3, block / chain::CHUNK_BLOCKS), gate: leaf_chunk(&self.pos, gate_leaf, 0) };
+            let resp = ResponseCtx { trace_root: self.trace_root, n_prompt: 1, n_pos: 1 };
+            verify_chain_point(&self.tier, &self.ctx, &resp, seed, 0, &p, 7, &link, None).map(|_| ())
+        }
+    }
+
+    #[test]
+    fn a_gated_head_output_needs_its_gate() {
+        let out_seeds = || seeds().filter(|s| draw::point(s, 0)[1] % 4 == 3);
+        assert!(out_seeds().count() >= 12);
+        let h = build_gated(true);
+        for s in out_seeds() {
+            assert_eq!(h.check_gated(&s, 5), Ok(()));
+            assert!(h.check_gated(&s, 1).is_err());
+        }
+        let raw = build_gated(false);
+        for s in out_seeds() {
+            assert_eq!(raw.check_gated(&s, 5), Err(crate::verify::Fail::Mismatch));
         }
     }
 
@@ -2831,14 +2958,28 @@ mod attn_tests {
         /// `zero_out`: the latent output is committed as zeros; `forge_cache`: the cache holds keys
         /// of no committed projection, the output follows it.
         fn build(zero_out: bool, forge_cache: bool) -> Mla {
+            build_rope(zero_out, forge_cache, false, false)
+        }
+
+        const ROPE_BASE: f32 = 10_000.0;
+
+        /// `rope`: the positional tails of the queries and keys are rotated; `declared`: the
+        /// manifest declares the rotation.
+        fn build_rope(zero_out: bool, forge_cache: bool, rope: bool, declared: bool) -> Mla {
             let none = manifest::NONE;
+            let rot = |x: &mut [f64], pos: usize| {
+                if rope {
+                    crate::attn::rope_neox(x, pos as u64, ROPE, ROPE_BASE as f64, None);
+                }
+            };
             let norm: Vec<f32> = (0..R).map(|i| 0.8 + 0.01 * (i % 17) as f32).collect();
             let weights: Vec<u8> = norm.iter().flat_map(|a| a.to_le_bytes()).collect();
             let chunk_leaves: Vec<Hash> = weights.chunks_exact(32).map(|c| *blake3::hash(c).as_bytes()).collect();
             let attn = AttnLinks {
-                q: 0, k: 1, v: none, q_norm: none, k_norm: 6, n_head: NH as u32, n_head_kv: 1, head_dim: HD as u32, rope_kind: 0,
-                n_rot: 0, rope_base: 0, kq_scale: KQ.to_bits(), swa_window: 0, softcap: 0, rope_freqs: none, v_norm: 0, gated: 0,
-                slot: 0, mla_rank: R as u32, absorb: 2, out: 3,
+                q: 0, k: 1, v: none, q_norm: none, k_norm: 6, n_head: NH as u32, n_head_kv: 1, head_dim: HD as u32,
+                rope_kind: if declared { crate::attn::ROPE_NEOX } else { 0 }, n_rot: if declared { ROPE as u32 } else { 0 },
+                rope_base: if declared { ROPE_BASE.to_bits() } else { 0 }, kq_scale: KQ.to_bits(), swa_window: 0, softcap: 0,
+                rope_freqs: none, v_norm: 0, gated: 0, slot: 0, mla_rank: R as u32, absorb: 2, out: 3,
             };
             let heads = |name: &str, k: usize, m: usize| {
                 let mut e = Entry::parse(&entry(name, manifest::ROLE_PRODUCT, k, m, 0, 0, Chain::None)).unwrap().0;
@@ -2877,6 +3018,7 @@ mod attn_tests {
                     let src = if forge_cache { vals(900 + p as u64, HD) } else { kv_a[p].clone() };
                     let mut k: Vec<f64> = src.iter().map(|&x| x as f64).collect();
                     rms_norm(&mut k[..R], Some(&norm), EPS);
+                    rot(&mut k[R..], p);
                     q8_0(&k.iter().map(|&x| x as f32).collect::<Vec<_>>())
                 })
                 .collect();
@@ -2889,6 +3031,7 @@ mod attn_tests {
                 for h in 0..NH {
                     let mut qh: Vec<f64> = absorbed[t][h * R..(h + 1) * R].iter().map(|&a| a as f64).collect();
                     qh.extend(q[t][h * QW + NOPE..(h + 1) * QW].iter().map(|&a| a as f64));
+                    rot(&mut qh[R..], t);
                     queries[t].push(qh.clone());
                     let ks = &keys[..=t];
                     let vs: Vec<Vec<f32>> = ks.iter().map(|k| k[..R].to_vec()).collect();
@@ -3019,6 +3162,31 @@ mod attn_tests {
             fn walk(&self, seed: &Hash) -> Result<usize, (Vec<u64>, Fail)> {
                 walk(&self.tier, &self.ctx, &self.resp(), seed, &|path, prev| self.open_phase(seed, path, prev))
             }
+        }
+
+        #[test]
+        fn honest_roped_latent_points_pass_and_a_rotation_mismatch_is_refused() {
+            let a = build_rope(false, false, true, true);
+            for s in seeds() {
+                assert_eq!(verify_attn_point(&a.tier, &a.ctx, &a.resp(), &s, &a.open(&s)), Ok(()));
+            }
+            // a rotation at position 0 is the identity: the cache check tells it from a later anchor
+            let later = |s: &Hash| {
+                let d = draw::point(s, ATTN_POINT);
+                d[3] % (d[0] % N_POS as u64 + 1) > 0
+            };
+            assert!(seeds().filter(|s| later(s)).count() > 16);
+            for (rope, declared) in [(true, false), (false, true)] {
+                let b = build_rope(false, false, rope, declared);
+                for s in seeds() {
+                    let r = verify_attn_point(&b.tier, &b.ctx, &b.resp(), &s, &b.open(&s));
+                    if later(&s) {
+                        assert_eq!(r, Err(Fail::Mismatch), "rope {rope} declared {declared}");
+                    }
+                }
+            }
+            set_test_budget(SMALL_BUDGET);
+            assert_eq!(seeds().map(|s| a.walk(&s).unwrap_or_else(|e| panic!("{e:?}"))).max(), Some(2));
         }
 
         #[test]
@@ -3739,6 +3907,8 @@ mod recur_tests {
         kda: bool,
         /// The KDA decay bounded below (`RECUR_KDA_BOUNDED`).
         bounded: bool,
+        /// The bounded decay with a positive scale (`RECUR_KDA_BOUNDED_POS`).
+        positive: bool,
         /// The manifest declares the other KDA decay than the trace follows.
         other_kind: bool,
         /// The state restarts from zero at every position.
@@ -3834,7 +4004,9 @@ mod recur_tests {
         let wbase = np + 1;
         let conv_idx = |c: usize| (wbase + if kda { c } else { 0 }) as u32;
         let links = RecurLinks {
-            kind: if cfg.bounded != cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else if kda { RECUR_KDA } else { RECUR_GDA },
+            kind: if cfg.positive {
+                if cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else { manifest::RECUR_KDA_BOUNDED_POS }
+            } else if cfg.bounded != cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else if kda { RECUR_KDA } else { RECUR_GDA },
             slot: 0,
             n_v_heads: NV as u32,
             n_k_heads: nk as u32,
@@ -3922,7 +4094,9 @@ mod recur_tests {
                 let beta = if cfg.big_beta && t == 0 { 4.0 } else { sig(y_t[beta_r as usize][h] as f64) };
                 let mut g: Vec<f64> = (0..gw).map(|i| {
                     let x = y_t[decay_r as usize][h * gw + i] as f64 + if cfg.fused_dt { 0.0 } else { dt[h * gw + i] as f64 };
-                    if cfg.bounded {
+                    if cfg.positive {
+                        manifest::KDA_GATE_LOWER_BOUND * sig(x * a[h] as f64)
+                    } else if cfg.bounded {
                         manifest::KDA_GATE_LOWER_BOUND * sig(-(x * a[h] as f64))
                     } else {
                         a[h] as f64 * if x > 20.0 { x } else { libm::log1p(libm::exp(x)) }
@@ -4088,8 +4262,14 @@ mod recur_tests {
         (0..64u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
     }
 
-    const GDA: Cfg = Cfg { kda: false, bounded: false, other_kind: false, reset: false, fake_k: false, zero_out: false, bad_ckpt: false, fused_dt: false, spike_o: false, big_beta: false, growing_decay: false, huge_v: false };
-    const KINDS: [Cfg; 4] = [GDA, Cfg { kda: true, ..GDA }, Cfg { kda: true, fused_dt: true, ..GDA }, Cfg { kda: true, bounded: true, ..GDA }];
+    const GDA: Cfg = Cfg { kda: false, bounded: false, positive: false, other_kind: false, reset: false, fake_k: false, zero_out: false, bad_ckpt: false, fused_dt: false, spike_o: false, big_beta: false, growing_decay: false, huge_v: false };
+    const KINDS: [Cfg; 5] = [
+        GDA,
+        Cfg { kda: true, ..GDA },
+        Cfg { kda: true, fused_dt: true, ..GDA },
+        Cfg { kda: true, bounded: true, ..GDA },
+        Cfg { kda: true, bounded: true, positive: true, ..GDA },
+    ];
 
     #[test]
     fn an_honest_recurrent_point_passes() {
@@ -4106,10 +4286,10 @@ mod recur_tests {
 
     #[test]
     fn a_decay_of_the_other_kind_is_refused() {
-        for bounded in [false, true] {
-            let rt = build(Cfg { kda: true, bounded, other_kind: true, ..GDA });
+        for (bounded, positive) in [(false, false), (true, false), (true, true)] {
+            let rt = build(Cfg { kda: true, bounded, positive, other_kind: true, ..GDA });
             for s in seeds() {
-                assert_eq!(rt.check(&s), Err(Fail::Mismatch), "bounded {bounded}");
+                assert_eq!(rt.check(&s), Err(Fail::Mismatch), "bounded {bounded} positive {positive}");
             }
         }
     }
