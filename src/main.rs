@@ -467,7 +467,7 @@ fn pom_tier_ladder() -> &'static [(keryx_miner::models::Tier, u64)] {
     ]
 }
 
-/// Ordinal rank of a tier (VeryLight=0 … VeryHigh=4), for the "≤ ceiling" comparison.
+/// Ordinal rank of a tier (VeryLight=0 … Max=7), for the "≤ ceiling" comparison.
 fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
     use keryx_miner::models::Tier::*;
     match t {

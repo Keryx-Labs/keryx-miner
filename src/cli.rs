@@ -4,7 +4,7 @@ use log::LevelFilter;
 use crate::Error;
 
 #[derive(Parser, Debug)]
-#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: Gemma-4-26B-A4B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model\n  (default)    Gemma-4-26B-A4B-abliterated (IQ4_XS) — 16GB+ VRAM\n  --high       Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM\n  --ultra      Ling-3.2-air (IQ4_XS) — 80GB+ VRAM\n  --very-ultra GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --max        DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the H17 lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
+#[clap(name = "keryx-miner", version, about = "A Keryx high performance GPU miner with Proof-of-Model and on-chain inference\n\nModel tiers from H18 — one model per tier (default: Gemma-4-26B-A4B):\n  --very-light Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model\n  (default)    Gemma-4-26B-A4B (IQ4_XS) — 16GB+ VRAM\n  --high       Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM\n  --ultra      Ling-3.2-air (IQ4_XS) — 80GB+ VRAM\n  --very-ultra GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --max        DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n\nBefore H18 the current lineup applies (Qwen3.5-9B, GLM-4-9B, Gemma-4-12B, Qwen3.8-27B, Kimi-Linear-48B).", term_width = 0)]
 pub struct Opt {
     // ── Inference ─────────────────────────────────────────────────────
 
@@ -68,7 +68,7 @@ pub struct Opt {
         long = "force-model",
         value_name = "TIER[,TIER...]",
         help = "Force the model tier per GPU (CUDA-driver order, CSV): e.g. --force-model light,very-high \
-                → GPU0=light, GPU1=very-high. Names: very-light|light|default|high|very-high|ultra|very-ultra. Bypasses the \
+                → GPU0=light, GPU1=very-high. Names: very-light|light|default|high|very-high|ultra|very-ultra|max. Bypasses the \
                 per-card VRAM check (an undersized card will OOM); unlisted/extra cards keep auto best-fit.",
         help_heading = "Inference"
     )]
