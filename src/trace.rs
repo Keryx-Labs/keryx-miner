@@ -364,7 +364,7 @@ const DECISION_SLOT: u8 = 6;
 
 /// Pointer head of the decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H18`.
 pub const DECISION_CTX: keryx_verifiable_inference::decision::DecisionCtx =
-    keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062 };
+    keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062, labels: &[] };
 
 /// Pointer head of `slot`; `None` for a chat slot.
 pub fn decision_ctx(slot: u8) -> Option<keryx_verifiable_inference::decision::DecisionCtx> {

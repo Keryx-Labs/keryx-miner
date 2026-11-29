@@ -1,4 +1,5 @@
-//! Decision requests: typed questions over a state, answered by a pointer head without generation.
+//! Decision requests: typed questions over a state, answered without generation by a pointer head
+//! or by the output head's logits of one label token per option.
 
 use crate::chain::{ChainCtx, shape};
 use crate::draw;
@@ -220,10 +221,14 @@ pub fn shape_ok(prompt_len: u32, answer_len: u32, max_tokens: u32, n_prompt: u32
 /// Consensus data of a decision tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionCtx {
-    /// Manifest rank of the pointer head product (`m` outputs, the first half read at the pointer).
+    /// Manifest rank of the head product: the pointer head (`m` outputs, the first half read at the
+    /// pointer), or the output head when `labels` is set.
     pub head_rank: u32,
     pub marker_tok: u32,
+    /// Last prompt token.
     pub pointer_tok: u32,
+    /// Label token of each option, in option order; empty for a pointer head.
+    pub labels: &'static [u32],
 }
 
 /// Relative tolerance of a recomputed score.
@@ -242,10 +247,11 @@ pub fn score(q: &[f32], o: &[f32]) -> (f64, f64) {
     (s * scale, mag * scale)
 }
 
-fn head_half(tier: &TierCtx, ctx: &ChainCtx, dctx: &DecisionCtx, resp: &ResponseCtx, leaf: &DecisionLeaf, t: u64, tok: u32, half: u64, m: u64) -> Result<Vec<f32>, Fail> {
-    let total = 4 * m;
+/// Chunk `index` of the head's `Y` leaf of `total` bytes at position `t`, whose token is `tok`.
+#[allow(clippy::too_many_arguments)]
+fn head_chunk(tier: &TierCtx, ctx: &ChainCtx, dctx: &DecisionCtx, resp: &ResponseCtx, leaf: &DecisionLeaf, t: u64, tok: u32, index: u64, total: u64) -> Result<Vec<f32>, Fail> {
     let c = &leaf.y;
-    if c.total_len as u64 != total || c.index as u64 != half {
+    if c.total_len as u64 != total || c.index as u64 != index {
         return Err(Fail::Shape);
     }
     let shape = shape(tier, ctx, tok);
@@ -258,6 +264,36 @@ fn head_half(tier: &TierCtx, ctx: &ChainCtx, dctx: &DecisionCtx, resp: &Response
         return Err(Fail::Trace);
     }
     crate::chain::finite_f32s(&c.chunk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn head_half(tier: &TierCtx, ctx: &ChainCtx, dctx: &DecisionCtx, resp: &ResponseCtx, leaf: &DecisionLeaf, t: u64, tok: u32, half: u64, m: u64) -> Result<Vec<f32>, Fail> {
+    head_chunk(tier, ctx, dctx, resp, leaf, t, tok, half, 4 * m)
+}
+
+/// The label decision: each position is its option's label token, each score the output head's
+/// logit of that token at the last prompt position, bit for bit.
+fn verify_labels(tier: &TierCtx, ctx: &ChainCtx, dctx: &DecisionCtx, resp: &ResponseCtx, seed: &Hash, a: &DecisionAnswer, op: &DecisionOpening) -> Result<(), Fail> {
+    let n = a.positions.len();
+    if n > dctx.labels.len() || a.positions[..] != dctx.labels[..n] || a.scores.iter().any(|s| !s.is_finite()) || op.marker != DecisionLeaf::default() {
+        return Err(Fail::Mismatch);
+    }
+    let head = open_entry(tier, &op.head, dctx.head_rank as u64)?;
+    if head.role != manifest::ROLE_OUTPUT || head.n_exp != 1 || head.glu_form != manifest::FORM_NONE {
+        return Err(Fail::Manifest);
+    }
+    let i = (draw::point(seed, DECISION_POINT)[0] % n as u64) as usize;
+    let tok = dctx.labels[i] as u64;
+    if tok >= head.m {
+        return Err(Fail::Manifest);
+    }
+    let byte = 4 * tok;
+    let chunk = head_chunk(tier, ctx, dctx, resp, &op.pointer, resp.n_prompt as u64 - 1, dctx.pointer_tok, byte / B3_CHUNK as u64, 4 * head.m)?;
+    let logit = *chunk.get((byte % B3_CHUNK as u64 / 4) as usize).ok_or(Fail::Shape)?;
+    if logit.to_bits() != a.scores[i].to_bits() {
+        return Err(Fail::Mismatch);
+    }
+    Ok(())
 }
 
 /// Verify the decision opening of a response whose generated-token root is `answer_root`: the
@@ -279,6 +315,9 @@ pub fn verify_decision_opening(
     let n_prompt = resp.n_prompt as u64;
     if resp.n_pos != resp.n_prompt || n_prompt < 2 {
         return Err(Fail::Shape);
+    }
+    if !dctx.labels.is_empty() {
+        return verify_labels(tier, ctx, dctx, resp, seed, &a, op);
     }
     let pointer = n_prompt - 1;
     if !a.positions.windows(2).all(|w| w[0] < w[1]) || a.positions.last().is_none_or(|&p| p as u64 >= pointer) || a.scores.iter().any(|s| !s.is_finite()) {
@@ -359,7 +398,7 @@ mod tests {
         let m_t = rt_range_proof(&leaves, 0, 1).0;
         let tier = TierCtx { r_t: [0; 32], n_chunks: 1, m_t, n_entries: entries.len() as u64, n_products: N_PRODUCTS };
         let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: N_PRODUCTS as u32, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
-        let dctx = DecisionCtx { head_rank: HEAD, marker_tok: MARKER, pointer_tok: POINTER };
+        let dctx = DecisionCtx { head_rank: HEAD, marker_tok: MARKER, pointer_tok: POINTER, labels: &[] };
         let mut toks: Vec<u32> = (0..n as u32).map(|i| 10 + i).collect();
         for &p in markers {
             toks[p] = MARKER;
@@ -520,6 +559,117 @@ mod tests {
         let (op, root) = f.opening(&f.answer(&MARKERS), &seed);
         let resp = ResponseCtx { trace_root: f.trace_root, n_prompt: 23, n_pos: 24 };
         assert_eq!(verify_decision_opening(&f.tier, &f.ctx, &f.dctx, &resp, &seed, &root, &op), Err(Fail::Shape));
+    }
+
+    const LABELS: [u32; 4] = [5, 260, 511, 699];
+    const LABEL_M: u64 = 700;
+
+    /// A label decision tier: the head is the output head of `LABEL_M` logits.
+    fn label_fixture(role: u8, labels: &'static [u32]) -> Fixture {
+        let mut f = fixture(24, &[], LABEL_M);
+        f.entries[HEAD as usize] = entry_bytes(LABEL_M, role);
+        let leaves: Vec<Hash> = f.entries.iter().map(|b| manifest::Entry::leaf(b)).collect();
+        f.tier.m_t = rt_range_proof(&leaves, 0, 1).0;
+        f.dctx.labels = labels;
+        f
+    }
+
+    impl Fixture {
+        fn label_answer(&self, n: usize) -> DecisionAnswer {
+            let p = self.toks.len() - 1;
+            DecisionAnswer { positions: self.dctx.labels[..n].to_vec(), scores: self.dctx.labels[..n].iter().map(|&l| self.ys[p].get(l as usize).copied().unwrap_or(0.0)).collect() }
+        }
+
+        /// The opening of the drawn option, with the logit chunk of `chunk_of` when set.
+        fn label_opening(&self, a: &DecisionAnswer, seed: &Hash, chunk_of: Option<u32>) -> (DecisionOpening, Hash) {
+            let plain = a.encode();
+            let i = (draw::point(seed, DECISION_POINT)[0] % a.positions.len() as u64) as usize;
+            let tok = chunk_of.unwrap_or(a.positions[i]);
+            let head = EntryOpening { index: HEAD, bytes: self.entries[HEAD as usize].clone(), path: rt_range_proof(&self.entries.iter().map(|b| manifest::Entry::leaf(b)).collect::<Vec<_>>(), HEAD as u64, 1).1 };
+            let pointer = self.leaf(self.toks.len() - 1, (tok as usize * 4 / B3_CHUNK).min(LABEL_M as usize * 4 / B3_CHUNK) as u32);
+            let op = DecisionOpening { response_txid: [1; 32], roots: None, head, answer: plain.clone(), marker: DecisionLeaf::default(), pointer };
+            (op, DecisionAnswer::commitment(&plain))
+        }
+    }
+
+    #[test]
+    fn honest_label_openings_verify_on_every_option() {
+        let f = label_fixture(manifest::ROLE_OUTPUT, &LABELS);
+        for n in [4, 2] {
+            let a = f.label_answer(n);
+            let mut hit = [false; 4];
+            for s in 0..64u8 {
+                let seed = [s; 32];
+                let (op, root) = f.label_opening(&a, &seed, None);
+                assert_eq!(f.verify(&op, &root, &seed), Ok(()));
+                hit[(draw::point(&seed, DECISION_POINT)[0] % n as u64) as usize] = true;
+                assert_eq!(DecisionOpening::decode(&op.encode()), Some(op));
+            }
+            assert!(hit[..n].iter().all(|&h| h));
+        }
+    }
+
+    #[test]
+    fn a_label_score_one_ulp_off_is_rejected() {
+        let f = label_fixture(manifest::ROLE_OUTPUT, &LABELS);
+        for s in 0..16u8 {
+            let seed = [s; 32];
+            let mut a = f.label_answer(4);
+            let i = (draw::point(&seed, DECISION_POINT)[0] % 4) as usize;
+            a.scores[i] = f32::from_bits(a.scores[i].to_bits() + 1);
+            let (op, root) = f.label_opening(&a, &seed, None);
+            assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Mismatch));
+        }
+    }
+
+    #[test]
+    fn positions_must_be_the_label_table() {
+        let f = label_fixture(manifest::ROLE_OUTPUT, &LABELS);
+        let seed = [5; 32];
+        let mut swapped = f.label_answer(4);
+        swapped.positions.swap(0, 1);
+        swapped.scores.swap(0, 1);
+        let mut extra = f.label_answer(4);
+        extra.positions.push(42);
+        extra.scores.push(0.0);
+        for a in [swapped, extra] {
+            let (op, root) = f.label_opening(&a, &seed, Some(LABELS[0]));
+            assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Mismatch));
+        }
+    }
+
+    #[test]
+    fn the_chunk_of_another_label_is_refused() {
+        let f = label_fixture(manifest::ROLE_OUTPUT, &LABELS);
+        let a = f.label_answer(4);
+        for s in 0..16u8 {
+            let seed = [s; 32];
+            let i = (draw::point(&seed, DECISION_POINT)[0] % 4) as usize;
+            let other = if LABELS[i] as usize * 4 / B3_CHUNK == 0 { LABELS[3] } else { LABELS[0] };
+            let (op, root) = f.label_opening(&a, &seed, Some(other));
+            assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Shape));
+        }
+    }
+
+    #[test]
+    fn a_label_opening_carries_no_marker() {
+        let f = label_fixture(manifest::ROLE_OUTPUT, &LABELS);
+        let seed = [6; 32];
+        let (mut op, root) = f.label_opening(&f.label_answer(4), &seed, None);
+        op.marker = f.leaf(3, 0);
+        assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Mismatch));
+    }
+
+    #[test]
+    fn the_label_head_must_be_the_output_head_and_hold_every_label() {
+        let seed = [7; 32];
+        let f = label_fixture(manifest::ROLE_PRODUCT, &LABELS);
+        let (op, root) = f.label_opening(&f.label_answer(4), &seed, None);
+        assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Manifest));
+        static BEYOND: [u32; 1] = [LABEL_M as u32];
+        let f = label_fixture(manifest::ROLE_OUTPUT, &BEYOND);
+        let (op, root) = f.label_opening(&f.label_answer(1), &seed, None);
+        assert_eq!(f.verify(&op, &root, &seed), Err(Fail::Manifest));
     }
 
     #[test]
