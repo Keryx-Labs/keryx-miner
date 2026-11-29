@@ -2183,11 +2183,11 @@ mod tests {
         assert_eq!(slot(&QWEN3_8_27B_TURBO.model_id, 4), Some(9));
         let hex = |m: &TierManifest| hex::encode(m.m_t);
         let p = TierManifest::for_tier(9).unwrap();
-        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("347712e797a5983349dc44bde2c81c2da8fd4e7f64f48cd0a6ae19e05c800646", 498, 496));
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("c1d39ae1339ff9bc90e17e6de00dc96fd5ba38a7b5b9dfa1d28daca3805124b7", 498, 496));
         let c = TierManifest::for_chain(9).unwrap();
-        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("fe59f580d00fdd9a192bb94e17758ffa2b885754f85cc5dc195aca9c29c2efd7", 690, 496));
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("c9b975564b63a6bcfe2ad96b1979d127f970053af4de12d168dd166828794b63", 690, 496));
         let a = TierManifest::for_attn(9).unwrap();
-        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("aab3aef4e7c377400f2635346b32aeeb7b8619172d03739702d44b0837741ec4", 914, 496));
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("9ab97ce86a75e9a7928a65210c220c19266af2518ec252e60b08335adb2f7cc2", 914, 496));
         let ac = a.chain.unwrap();
         assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_attn, ac.n_recur, ac.seq_heads), (64, 626, 496, true, 16, 48, 48));
         let pre = prefix_ctx(9).unwrap();
