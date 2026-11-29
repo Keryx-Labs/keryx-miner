@@ -98,7 +98,7 @@ pub fn build_link(unigram: bool) -> LinkKit {
         r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64,
         m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 2, n_products: 1,
     };
-    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let tokens: Vec<u32> = (0..N as u32).map(|i| (i * 7 + 2) % 16).collect();
     let n_leaves = crate::chain::n_pos_leaves(1, 1, 0) as usize;
     let pos: Vec<(Vec<Vec<u8>>, Vec<Hash>)> = (0..N)
@@ -254,7 +254,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     ];
     let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
     let tier = TierCtx { r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64, m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 4, n_products: 1 };
-    let ctx = ChainCtx { n_sel: 0, n_comp: 0, n_engram: 1, n_moe_out: 0, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 1, n_moe_out: 0, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let n_leaves = crate::chain::n_pos_leaves(1, 2, 0) as usize + 1;
     let f = |v: &[f32]| v.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>();
     let rn = |v: &[f32]| {

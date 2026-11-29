@@ -1,6 +1,6 @@
 //! Recomputation of a recurrent layer's delta rule over one segment of one head.
 
-use crate::chain::{ChainCtx, block_outliers, chunk_leaf, f32_weights, f32s, shape_any};
+use crate::chain::{ChainCtx, block_outliers_within, chunk_leaf, f32_weights, f32s, shape_any};
 use crate::draw;
 use crate::manifest::{self, Chain, RECUR_KDA_BOUNDED, RECUR_KDA_BOUNDED_POS};
 use crate::merkle::{B3_CHUNK, Hash, b3_fold, b3_verify};
@@ -24,6 +24,37 @@ pub const RECUR_OUT_SPARE: usize = 4;
 
 /// Smallest step of a recorded f16 value.
 const F16_MIN_STEP: f64 = 1.0 / 16_777_216.0;
+
+/// Half the f16 step at a value rounded to f16.
+fn f16_half_step(x: f64) -> f64 {
+    let a = x.abs();
+    if a < libm::ldexp(1.0, -14) { libm::ldexp(1.0, -25) } else { libm::ldexp(1.0, libm::ilogb(a) - 11) }
+}
+
+/// Input of the output projection from a recorded output, and with `f16_slack` the largest
+/// change of each value over the f16 rounding of that record.
+pub(crate) fn out_projection_input(o: &[f32], gate: &[f32], norm: &[f32], eps: f64, kda: bool, f16_slack: bool) -> (Vec<f64>, Vec<f64>) {
+    let n = o.len() as f64;
+    let ms = o.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / n;
+    let rn = 1.0 / libm::sqrt(ms + eps);
+    let w: Vec<f64> = (0..o.len())
+        .map(|i| {
+            let z = gate[i] as f64;
+            norm[i] as f64 * if kda { sigmoid(z) } else { z * sigmoid(z) }
+        })
+        .collect();
+    let y = (0..o.len()).map(|i| o[i] as f64 * rn * w[i]).collect();
+    if !f16_slack {
+        return (y, Vec::new());
+    }
+    let u: Vec<f64> = o.iter().map(|&x| f16_half_step(x as f64)).collect();
+    let du = libm::sqrt(u.iter().map(|x| x * x).sum::<f64>() / n);
+    let lo = (libm::sqrt(ms) - du).max(0.0);
+    let rn_hi = 1.0 / libm::sqrt(lo * lo + eps);
+    let drn = du * rn * rn_hi;
+    let slack = (0..o.len()).map(|i| w[i].abs() * (u[i] * rn_hi + (o[i] as f64).abs() * drn)).collect();
+    (y, slack)
+}
 
 fn rms(v: &[f32]) -> f64 {
     libm::sqrt(v.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / v.len().max(1) as f64)
@@ -258,16 +289,87 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     if !b3_verify(&root_p, pshape.n_leaves, 2 * ll.proj as u64, blake3::hash(&op.out.bytes).as_bytes(), &op.out.leaf_path) {
         return Err(Fail::Trace);
     }
-    let ms = rec.o.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / hd as f64;
-    let rn = 1.0 / libm::sqrt(ms + eps);
-    let y: Vec<f64> = (0..hd)
-        .map(|i| {
-            let z = gate[i] as f64;
-            let act = if kda { sigmoid(z) } else { z * sigmoid(z) };
-            rec.o[i] as f64 * rn * norm[i] as f64 * act
-        })
-        .collect();
-    let dev = block_outliers(&op.out.bytes, lay, (nv64 * hd64) as usize, h as usize * hd / 32, &y, THRESHOLD);
+    let (y, slack) = out_projection_input(&rec.o, &gate, &norm, eps, kda, ctx.recur_out_f16);
+    let dev = block_outliers_within(&op.out.bytes, lay, (nv64 * hd64) as usize, h as usize * hd / 32, &y, &slack, THRESHOLD);
     let ok = dev.is_some_and(|(dv, spare)| dv <= RECUR_OUT_MAX && spare <= RECUR_OUT_SPARE);
     ok.then_some(()).ok_or(Fail::Mismatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::q8;
+    use crate::testkit::q8_1_row;
+
+    const HD: usize = 128;
+    const EPS: f64 = 1e-6;
+
+    fn wave(i: usize, k: f64) -> f64 {
+        libm::sin(i as f64 * k + 0.3) + 0.5 * libm::cos(i as f64 * 2.7 * k)
+    }
+
+    fn row(scale: f64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let o = (0..HD).map(|i| (scale * wave(i, 0.71)) as f32).collect();
+        let gate = (0..HD).map(|i| (2.0 * wave(i, 1.37)) as f32).collect();
+        let norm = (0..HD).map(|i| (30.0 * (1.0 + 0.4 * wave(i, 0.23))) as f32).collect();
+        (o, gate, norm)
+    }
+
+    fn passes(x: &[u8], y: &[f64], slack: &[f64]) -> bool {
+        crate::chain::block_outliers_within(x, q8::MMVQ, HD, 0, y, slack, THRESHOLD)
+            .is_some_and(|(dv, spare)| dv <= RECUR_OUT_MAX && spare <= RECUR_OUT_SPARE)
+    }
+
+    /// The projection input from the f32 output, and the f16 record of that output.
+    fn honest(scale: f64, kda: bool) -> (Vec<u8>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let (o, gate, norm) = row(scale);
+        let (y, _) = out_projection_input(&o, &gate, &norm, EPS, kda, false);
+        let rec: Vec<f32> = o.iter().map(|&v| crate::f16::round(v)).collect();
+        (q8_1_row(&y), rec, gate, norm)
+    }
+
+    #[test]
+    fn a_near_zero_output_passes_only_with_its_f16_slack() {
+        for kda in [false, true] {
+            let (x, rec, gate, norm) = honest(5.7e-7, kda);
+            let (y, _) = out_projection_input(&rec, &gate, &norm, EPS, kda, false);
+            assert!(!passes(&x, &y, &[]));
+            let (y, slack) = out_projection_input(&rec, &gate, &norm, EPS, kda, true);
+            assert!(passes(&x, &y, &slack));
+        }
+    }
+
+    #[test]
+    fn the_f16_slack_still_refuses_a_forged_output() {
+        let step = libm::ldexp(1.0, -24) as f32;
+        let (x, rec, gate, norm) = honest(5.7e-7, false);
+        let mut forged = rec.clone();
+        for v in forged.iter_mut().step_by(16) {
+            *v += 12.0 * step;
+        }
+        let (y, slack) = out_projection_input(&forged, &gate, &norm, EPS, false, true);
+        assert!(!passes(&x, &y, &slack));
+        let flipped: Vec<f32> = rec.iter().map(|v| -v).collect();
+        let (y, slack) = out_projection_input(&flipped, &gate, &norm, EPS, false, true);
+        assert!(!passes(&x, &y, &slack));
+
+        let (x, rec, gate, norm) = honest(0.1, false);
+        let (y, slack) = out_projection_input(&rec, &gate, &norm, EPS, false, true);
+        assert!(passes(&x, &y, &slack));
+        let d: Vec<f64> = q8::blocks(&x, q8::MMVQ, HD).unwrap().iter().map(|b| b.0 as f64).collect();
+        let shifted: Vec<f64> = y.iter().enumerate().map(|(i, a)| if i % 32 < 5 { a + 3.0 * d[i / 32] } else { *a }).collect();
+        assert!(!passes(&x, &shifted, &slack));
+    }
+
+    #[test]
+    fn f16_half_steps() {
+        assert_eq!(f16_half_step(0.0), libm::ldexp(1.0, -25));
+        assert_eq!(f16_half_step(3e-6), libm::ldexp(1.0, -25));
+        assert_eq!(f16_half_step(1.0), libm::ldexp(1.0, -11));
+        assert_eq!(f16_half_step(-1.5), libm::ldexp(1.0, -11));
+        assert_eq!(f16_half_step(2.0), libm::ldexp(1.0, -10));
+        for v in [3e-6f32, 7.1e-5, 0.37, -12.3] {
+            assert!(((crate::f16::round(v) - v) as f64).abs() <= f16_half_step(crate::f16::round(v) as f64));
+        }
+    }
 }

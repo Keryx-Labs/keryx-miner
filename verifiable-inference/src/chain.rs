@@ -46,6 +46,8 @@ pub struct ChainCtx {
     /// Leaves per position of the MoE output of each slot, after the n-gram leaves (block-residual
     /// models, whose FFN output goes through a convolution before its residual addition); 0 = none.
     pub n_moe_out: u32,
+    /// The recurrent output check allows for the f16 rounding of the recorded output.
+    pub recur_out_f16: bool,
 }
 /// Relative tolerance of a residual addition, per element.
 pub const EPS_RESID: f64 = 1e-6;
@@ -223,6 +225,14 @@ pub fn block_deviation(x: &[u8], layout: u8, k: usize, first_block: usize, v: &[
 /// Worst deviation of `v` against the Q8 blocks of `x` from `first_block`, and the most values of
 /// one block past `base`.
 pub fn block_outliers(x: &[u8], layout: u8, k: usize, first_block: usize, v: &[f64], base: f64) -> Option<(f64, usize)> {
+    block_outliers_within(x, layout, k, first_block, v, &[], base)
+}
+
+/// `block_outliers` with each value of `v` free to move by up to `slack[i]` (none past its end).
+pub fn block_outliers_within(x: &[u8], layout: u8, k: usize, first_block: usize, v: &[f64], slack: &[f64], base: f64) -> Option<(f64, usize)> {
+    if slack.len() > v.len() || slack.iter().any(|s| !(s.is_finite() && *s >= 0.0)) {
+        return None;
+    }
     let blocks = q8::blocks(x, layout, k)?;
     let n = v.len().div_ceil(32);
     let vmax = v.iter().fold(0f64, |m, a| m.max(a.abs()));
@@ -240,7 +250,8 @@ pub fn block_outliers(x: &[u8], layout: u8, k: usize, first_block: usize, v: &[f
         }
         let mut over = 0;
         for (j, a) in vals.iter().enumerate() {
-            let dev = (q[j] as f64 - a / *d as f64).abs();
+            let s = slack.get(b * 32 + j).copied().unwrap_or(0.0) / (*d as f64).abs();
+            let dev = ((q[j] as f64 - a / *d as f64).abs() - s).max(0.0);
             worst = worst.max(dev);
             over += (dev > base) as usize;
         }
