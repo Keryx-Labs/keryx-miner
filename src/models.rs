@@ -397,7 +397,7 @@ pub const H18_TIER_COUNT: usize = 7;
 
 /// Whether `model_id` is a decision model. MUST equal the node's `DECISION_MODELS_H18`.
 pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
-    *model_id == KEV_4B.model_id
+    *model_id == KEV_4B.model_id || *model_id == GLIDE_9B.model_id
 }
 
 /// Whether `model_id` is one of the Proof-of-Model tier models. DAA-independent — used at startup

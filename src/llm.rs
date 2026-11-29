@@ -1696,8 +1696,8 @@ fn run_decision_request(spec: &ModelSpec, prompt: &str, traced: Option<Traced>) 
 
 /// The traced decision of a request: its answer plaintext and the trace committing to it.
 fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Vec<u8>, crate::trace::ResponseTrace), crate::llama_engine::GenError> {
-    use crate::llama_engine::{tokenize, trace_decision, GenError};
-    use keryx_verifiable_inference::decision::{kev_segments, score, DecisionAnswer, DecisionRequest, Segment};
+    use crate::llama_engine::{trace_decision, trace_labels, GenError};
+    use keryx_verifiable_inference::decision::{kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
     let fail = |s: &str| GenError::Failed(s.to_string());
     let dev = dev_id as usize;
     let plain = hex::decode(prompt).map_err(|_| fail("decision prompt is not hex"))?;
@@ -1707,26 +1707,32 @@ fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Ve
         .ok_or_else(|| fail("no stage-2 manifest"))?;
     let (_, pctx) = crate::trace::chain_ctx(t.tier).ok_or_else(|| fail("no stage-2 context"))?;
     let prefix = crate::trace::prefix_tokens(&pctx, &t.request_hash);
-    let mut tokens: Vec<i32> = Vec::new();
-    for seg in kev_segments(&req) {
-        match seg {
-            Segment::Special(s) => match tokenize(gguf, dev, s, true).map_err(GenError::Failed)?[..] {
-                [id] => tokens.push(id),
-                _ => return Err(fail("a special token of the template is not one token")),
-            },
-            Segment::Text(x) => tokens.extend(tokenize(gguf, dev, &x, false).map_err(GenError::Failed)?),
-            Segment::Prefix => {
-                if tokens.len() != pctx.offset as usize {
-                    return Err(fail("the prefix is not at its offset"));
-                }
-                tokens.extend_from_slice(&prefix);
-            }
+    let fits = |tokens: &[i32]| {
+        tokens.len() as u32 >= keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len) && tokens.last() == Some(&(dctx.pointer_tok as i32))
+    };
+    if !dctx.labels.is_empty() {
+        let codes = label_codes(gguf, dev, dctx.labels)?;
+        let n = req.options.len();
+        if n > codes.len() {
+            return Err(fail("more options than label codes"));
         }
+        let tokens = render_segments(gguf, dev, pplx_segments(&req, &codes[..n]), &prefix, pctx.offset)?;
+        if !fits(&tokens) {
+            return Err(fail("the rendered prompt does not fit the decision shape"));
+        }
+        let d = trace_labels(gguf, dev, &tokens, &dctx.labels[..n])?;
+        if d.logits.len() != n || d.logits.iter().any(|s| !s.is_finite()) {
+            return Err(fail("non-finite decision score"));
+        }
+        let answer = DecisionAnswer { positions: dctx.labels[..n].to_vec(), scores: d.logits }.encode();
+        let trace = decision_trace(&m, t.attention, &answer, tokens, d.ubatch, d.leaves, d.seq)?;
+        return Ok((answer, trace));
     }
-    let n_prompt = tokens.len() as u32;
-    if n_prompt < keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len) || tokens.last() != Some(&(dctx.pointer_tok as i32)) {
+    let tokens = render_segments(gguf, dev, kev_segments(&req), &prefix, pctx.offset)?;
+    if !fits(&tokens) {
         return Err(fail("the rendered prompt does not fit the decision shape"));
     }
+    let n_prompt = tokens.len() as u32;
     let d = trace_decision(gguf, dev, &tokens)?;
     let (Some((&pointer, markers)), Some((q_row, o_rows))) = (d.positions.split_last(), d.rows.split_last()) else {
         return Err(fail("no decision rows"));
@@ -1744,14 +1750,81 @@ fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Ve
         return Err(fail("non-finite decision score"));
     }
     let answer = DecisionAnswer { positions: markers.to_vec(), scores }.encode();
-    let mut record = crate::trace::TraceRecord::new_chain(&m, n_prompt, d.ubatch, d.leaves, &tokens).ok_or_else(|| fail("incomplete decision trace"))?;
-    record.tokens_root = Some(DecisionAnswer::commitment(&answer));
-    let seq = match (t.attention, d.seq) {
+    let trace = decision_trace(&m, t.attention, &answer, tokens, d.ubatch, d.leaves, d.seq)?;
+    Ok((answer, trace))
+}
+
+/// The tokens of a rendered decision prompt, the request prefix at `offset`.
+fn render_segments(
+    gguf: &str,
+    dev: usize,
+    segments: Vec<keryx_verifiable_inference::decision::Segment>,
+    prefix: &[i32],
+    offset: u32,
+) -> Result<Vec<i32>, crate::llama_engine::GenError> {
+    use crate::llama_engine::{tokenize, GenError};
+    use keryx_verifiable_inference::decision::Segment;
+    let fail = |s: &str| GenError::Failed(s.to_string());
+    let mut tokens: Vec<i32> = Vec::new();
+    for seg in segments {
+        match seg {
+            Segment::Special(s) => match tokenize(gguf, dev, s, true).map_err(GenError::Failed)?[..] {
+                [id] => tokens.push(id),
+                _ => return Err(fail("a special token of the template is not one token")),
+            },
+            Segment::Text(x) => tokens.extend(tokenize(gguf, dev, &x, false).map_err(GenError::Failed)?),
+            Segment::Prefix => {
+                if tokens.len() != offset as usize {
+                    return Err(fail("the prefix is not at its offset"));
+                }
+                tokens.extend_from_slice(prefix);
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+/// The single-token label codes of the model hosting `gguf`, checked against the tier's `labels`.
+fn label_codes(gguf: &str, dev: usize, labels: &[u32]) -> Result<Vec<String>, crate::llama_engine::GenError> {
+    use crate::llama_engine::{tokenize, GenError};
+    let (mut codes, mut ids) = (Vec::new(), Vec::new());
+    for c in keryx_verifiable_inference::decision::label_codes() {
+        if ids.len() == labels.len() {
+            break;
+        }
+        if let [id] = tokenize(gguf, dev, &c, false).map_err(GenError::Failed)?[..] {
+            codes.push(c);
+            ids.push(id as u32);
+        }
+    }
+    if ids != labels {
+        return Err(GenError::Failed("the model's label codes differ from the tier's".into()));
+    }
+    Ok(codes)
+}
+
+/// The response trace of a decision prompt, committing to `answer` in place of generated tokens.
+#[allow(clippy::too_many_arguments)]
+fn decision_trace(
+    m: &crate::trace::TierManifest,
+    attention: bool,
+    answer: &[u8],
+    tokens: Vec<i32>,
+    ubatch: Vec<u32>,
+    leaves: Vec<[u8; 32]>,
+    seq: Option<Vec<[u8; 32]>>,
+) -> Result<crate::trace::ResponseTrace, crate::llama_engine::GenError> {
+    use crate::llama_engine::GenError;
+    let fail = |s: &str| GenError::Failed(s.to_string());
+    let n_prompt = tokens.len() as u32;
+    let mut record = crate::trace::TraceRecord::new_chain(m, n_prompt, ubatch, leaves, &tokens).ok_or_else(|| fail("incomplete decision trace"))?;
+    record.tokens_root = Some(keryx_verifiable_inference::decision::DecisionAnswer::commitment(answer));
+    let seq = match (attention, seq) {
         (true, Some(leaves)) => Some(crate::trace::SeqTrace::new(leaves).ok_or_else(|| fail("empty sequence leaves"))?),
         (true, None) => return Err(fail("no sequence leaves")),
         (false, _) => None,
     };
-    Ok((answer, crate::trace::ResponseTrace { record, tokens, seq }))
+    Ok(crate::trace::ResponseTrace { record, tokens, seq })
 }
 
 /// Context tokens the node reserves beyond the prompt and the answer budget.
@@ -2168,8 +2241,8 @@ mod tests {
         // Positive control: an unknown model does fall back, so the tail below really is the
         // fallback's signature and the loop is not asserting a tautology.
         assert!(format_prompt_by_name("not-a-real-model", "hi").ends_with("<|im_start|>assistant\n"));
-        // Kev is a decision model: no chat turn.
-        for spec in crate::models::REGISTRY.iter().filter(|s| s.model_id != crate::models::KEV_4B.model_id) {
+        // Decision models have no chat turn.
+        for spec in crate::models::REGISTRY.iter().filter(|s| !crate::models::is_decision_model(&s.model_id)) {
             let templated = format_prompt_by_name(spec.name, "hi");
             assert!(
                 !templated.ends_with("<|im_start|>assistant\n"),

@@ -53,6 +53,7 @@ type TraceLeafCountFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type TraceReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize, *mut u32, usize, *mut u32) -> c_int;
 type TokenizeFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int, *mut i32, c_int) -> c_int;
 type DecisionRowsFn = unsafe extern "C" fn(*mut c_void, *mut u32, c_int, *mut f32, usize, *mut c_int) -> c_int;
+type LastLogitsFn = unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32) -> c_int;
 type ReplayFn = unsafe extern "C" fn(
     *mut c_void,
     *const i32,
@@ -103,7 +104,7 @@ type SeqReplayFn = unsafe extern "C" fn(
     *mut u32,
 ) -> c_int;
 
-pub(crate) const ABI: c_int = 15;
+pub(crate) const ABI: c_int = 16;
 /// Context kept for the block task while the context pad is resident.
 const TASK_CONTEXT_TOKENS: c_int = 64;
 /// Largest captured leaf the engine hands back.
@@ -170,6 +171,7 @@ struct Engine {
     seq_roots: SeqRootsFn,
     seq_replay: SeqReplayFn,
     decision_rows: DecisionRowsFn,
+    last_logits: LastLogitsFn,
     tokenize: TokenizeFn,
     ctx_acquire: CtxAcquireFn,
     free: FreeFn,
@@ -495,9 +497,10 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
         ) else {
             return Err(failed("symbols", format!("{} is missing sequence symbols", so.display()), false));
         };
-        let (Some(ctx_acquire), Some(decision_rows), Some(tokenize)) = (
+        let (Some(ctx_acquire), Some(decision_rows), Some(last_logits), Some(tokenize)) = (
             sym::<CtxAcquireFn>(lib, "keryx_llama_context_acquire"),
             sym::<DecisionRowsFn>(lib, "keryx_llama_decision_rows"),
+            sym::<LastLogitsFn>(lib, "keryx_llama_last_logits"),
             sym::<TokenizeFn>(lib, "keryx_llama_tokenize"),
         ) else {
             return Err(failed("symbols", format!("{} is missing context symbols", so.display()), false));
@@ -575,6 +578,7 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
             seq_roots,
             seq_replay,
             decision_rows,
+            last_logits,
             tokenize,
             ctx_acquire,
             free,
@@ -963,6 +967,49 @@ pub fn trace_decision(gguf: &str, gpu: usize, tokens: &[i32]) -> Result<TracedDe
     let slot = slot(gpu);
     let mut g = slot.lock().map_err(|_| GenError::Unavailable)?;
     let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, gpu, tokens)?;
+    let mut n: c_int = 0;
+    let rc = unsafe { (e.decision_rows)(e.model, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, &mut n) };
+    if rc == -1 || n <= 0 {
+        return Err(GenError::Failed(engine_error(e, "no decision rows")));
+    }
+    let mut positions = vec![0u32; n as usize];
+    let mut flat = vec![0f32; n as usize * 1024];
+    let width = unsafe { (e.decision_rows)(e.model, positions.as_mut_ptr(), n, flat.as_mut_ptr(), flat.len(), &mut n) };
+    if width <= 0 || n as usize != positions.len() || n as usize * width as usize > flat.len() {
+        return Err(GenError::Failed(engine_error(e, &format!("decision rows unavailable ({width})"))));
+    }
+    let rows = flat.chunks_exact(width as usize).take(n as usize).map(<[f32]>::to_vec).collect();
+    Ok(TracedDecision { ubatch, leaves, seq, positions, rows })
+}
+
+/// A traced label-decision prompt: its trace and the logits of the label tokens at its last position.
+#[derive(Debug, Clone, Default)]
+pub struct TracedLabels {
+    pub ubatch: Vec<u32>,
+    pub leaves: Vec<[u8; 32]>,
+    pub seq: Option<Vec<[u8; 32]>>,
+    pub logits: Vec<f32>,
+}
+
+/// Traced evaluation of the prompt `tokens` and the logits of `labels` at its last position.
+pub fn trace_labels(gguf: &str, gpu: usize, tokens: &[i32], labels: &[u32]) -> Result<TracedLabels, GenError> {
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| GenError::Unavailable)?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, gpu, tokens)?;
+    let ids: Vec<i32> = labels.iter().map(|&l| l as i32).collect();
+    let mut logits = vec![0f32; ids.len()];
+    let rc = unsafe { (e.last_logits)(e.model, ids.as_ptr(), ids.len() as c_int, logits.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(GenError::Failed(engine_error(e, &format!("label logits unavailable ({rc})"))));
+    }
+    Ok(TracedLabels { ubatch, leaves, seq, logits })
+}
+
+/// Traced evaluation of a prompt with nothing generated: its batching, leaves and sequence roots.
+#[allow(clippy::type_complexity)]
+fn trace_prompt(e: &mut Engine, gpu: usize, tokens: &[i32]) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), GenError> {
     ensure_full_context(e, gpu, 0).map_err(GenError::Failed)?;
     let e = &*e;
     if tokens.len() + 16 > e.n_ctx.max(0) as usize {
@@ -981,19 +1028,7 @@ pub fn trace_decision(gguf: &str, gpu: usize, tokens: &[i32]) -> Result<TracedDe
         return Err(GenError::Failed(format!("trace read failed ({rc}), {n_pos} positions traced for {} fed", tokens.len())));
     }
     let seq = if e.seq_leaves > 0 { Some(read_seq_roots(e).map_err(GenError::Failed)?) } else { None };
-    let mut n: c_int = 0;
-    let rc = unsafe { (e.decision_rows)(e.model, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, &mut n) };
-    if rc == -1 || n <= 0 {
-        return Err(GenError::Failed(engine_error(e, "no decision rows")));
-    }
-    let mut positions = vec![0u32; n as usize];
-    let mut flat = vec![0f32; n as usize * 1024];
-    let width = unsafe { (e.decision_rows)(e.model, positions.as_mut_ptr(), n, flat.as_mut_ptr(), flat.len(), &mut n) };
-    if width <= 0 || n as usize != positions.len() || n as usize * width as usize > flat.len() {
-        return Err(GenError::Failed(engine_error(e, &format!("decision rows unavailable ({width})"))));
-    }
-    let rows = flat.chunks_exact(width as usize).take(n as usize).map(<[f32]>::to_vec).collect();
-    Ok(TracedDecision { ubatch, leaves, seq, positions, rows })
+    Ok((ubatch, leaves, seq))
 }
 
 fn read_seq_roots(e: &Engine) -> Result<Vec<[u8; 32]>, String> {

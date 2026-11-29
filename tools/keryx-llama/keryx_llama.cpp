@@ -476,12 +476,14 @@ static int keryx_feed_prompt(KeryxLlama* h, const llama_token* toks, int n) {
     return 0;
 }
 
-// Whether the model carries a decision head (`<arch>.decision.type`).
+// Whether the model answers decisions by a pointer head (`<arch>.decision.type` = kev). Other
+// decision types read output-head logits and run as a plain model.
 static bool keryx_is_decision_model(const llama_model* model) {
     char arch[64] = {0};
-    char v[64];
+    char v[64] = {0};
     if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) return false;
-    return llama_model_meta_val_str(model, (std::string(arch) + ".decision.type").c_str(), v, sizeof(v)) >= 0;
+    if (llama_model_meta_val_str(model, (std::string(arch) + ".decision.type").c_str(), v, sizeof(v)) < 0) return false;
+    return std::string(v) == "kev";
 }
 
 // Token fed as padding: a newline, else the end-of-sequence token.
@@ -528,7 +530,7 @@ static llama_sampler* keryx_make_sampler(const llama_model* model) {
     return smpl;
 }
 
-KERYX_EXPORT int keryx_llama_abi() { return 15; }
+KERYX_EXPORT int keryx_llama_abi() { return 16; }
 
 // Reason for the last failed call on this thread; empty when none. Valid until the next call.
 KERYX_EXPORT const char* keryx_llama_last_error() { return keryx_last_error.c_str(); }
@@ -982,6 +984,22 @@ KERYX_EXPORT int keryx_llama_decision_rows(KeryxLlama* h, uint32_t* positions, i
     memcpy(positions, h->decision_pos.data(), (size_t)n * sizeof(uint32_t));
     memcpy(rows, h->decision_rows.data(), h->decision_rows.size() * sizeof(float));
     return width;
+}
+
+// Logits of tokens `ids` at the last position of the last prompt fed to a plain model. Returns 0,
+// -1 (arguments or a pointer-head model), -6 (no logits).
+KERYX_EXPORT int keryx_llama_last_logits(KeryxLlama* h, const int32_t* ids, int n, float* out) {
+    if (!h || !ids || !out || n <= 0) return -1;
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    if (!keryx_has_ctx(h) || h->decision) return -1;
+    const float* l = llama_get_logits_ith(h->ctx, -1);
+    if (!l) return -6;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(h->model));
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) return -1;
+        out[i] = l[ids[i]];
+    }
+    return 0;
 }
 
 // Traced evaluation of `tokens` as a prompt with nothing generated; the trace is read with

@@ -259,6 +259,9 @@ pub fn decision_opening(
     use keryx_verifiable_inference::decision::{score, DecisionAnswer, DECISION_POINT};
     use keryx_verifiable_inference::opening::{DecisionLeaf, DecisionOpening};
     let rec = &trace.record;
+    if !dctx.labels.is_empty() {
+        return label_opening(m, trace, dctx, seed, response_txid, ys);
+    }
     let pos = decision_positions(&trace.tokens, rec.n_prompt, dctx);
     let n = pos.len() - 1;
     if n == 0 || ys.len() != pos.len() {
@@ -297,6 +300,57 @@ pub fn decision_opening(
         head: m.entry_opening(dctx.head_rank as u64),
         answer,
         marker,
+        pointer,
+    };
+    Ok(op.encode())
+}
+
+/// The label decision opening: `ys` holds the output head at the last prompt position, the answer
+/// is the one over the first labels whose commitment the trace carries.
+fn label_opening(
+    m: &TierManifest,
+    trace: &ResponseTrace,
+    dctx: &keryx_verifiable_inference::decision::DecisionCtx,
+    seed: &Hash,
+    response_txid: [u8; 32],
+    ys: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    use keryx_verifiable_inference::decision::{DecisionAnswer, DECISION_POINT};
+    use keryx_verifiable_inference::opening::{DecisionLeaf, DecisionOpening};
+    let rec = &trace.record;
+    let t = rec.n_prompt.checked_sub(1).ok_or("empty decision prompt")?;
+    let leaf = 2 * dctx.head_rank + 1;
+    let [y] = ys else { return Err("decision head outputs missing".into()) };
+    if *blake3::hash(y).as_bytes() != rec.leaf(t as u64, leaf) {
+        return Err("a replayed head output does not reproduce the trace".into());
+    }
+    if y.len() as u64 != 4 * m.entry(dctx.head_rank as u64).m {
+        return Err("head output of an unexpected width".into());
+    }
+    let logit = |tok: u32| y.get(4 * tok as usize..4 * tok as usize + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let answer = (1..=dctx.labels.len())
+        .filter_map(|n| {
+            let scores = dctx.labels[..n].iter().map(|&l| logit(l)).collect::<Option<Vec<f32>>>()?;
+            let a = DecisionAnswer { positions: dctx.labels[..n].to_vec(), scores }.encode();
+            (Some(DecisionAnswer::commitment(&a)) == rec.tokens_root).then_some(a)
+        })
+        .next()
+        .ok_or("the rebuilt answer does not match its commitment")?;
+    let n = DecisionAnswer::decode(&answer).ok_or("malformed rebuilt answer")?.positions.len();
+    let i = (draw::point(seed, DECISION_POINT)[0] % n as u64) as usize;
+    let c = 4 * dctx.labels[i] as u64 / B3_CHUNK as u64;
+    let pointer = DecisionLeaf {
+        n_ubatch: *rec.ubatch.get(t as usize).ok_or("no batch of the last position")?,
+        pos_path: b3_path(&rec.pos_roots, t as usize),
+        meta_path: b3_path(rec.leaves_at(t as u64), rec.n_leaves - 1),
+        y: leaf_chunk(rec, t as u64, leaf, y, c).ok_or("decision leaves unavailable")?,
+    };
+    let op = DecisionOpening {
+        response_txid,
+        roots: trace.seq.as_ref().map(|s| (rec.trace_root, s.root)),
+        head: m.entry_opening(dctx.head_rank as u64),
+        answer,
+        marker: DecisionLeaf::default(),
         pointer,
     };
     Ok(op.encode())
@@ -366,9 +420,50 @@ const DECISION_SLOT: u8 = 6;
 pub const DECISION_CTX: keryx_verifiable_inference::decision::DecisionCtx =
     keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062, labels: &[] };
 
-/// Pointer head of `slot`; `None` for a chat slot.
+/// Label token of each GLiDE-9B option code. MUST equal the node's `GLIDE_9B_LABELS`.
+pub const GLIDE_9B_LABELS: [u32; 255] = [
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 5840, 1803, 1646, 1745, 13276, 8018, 1825, 28946, 15015, 29595,
+    11568, 939, 1354, 1058, 18183, 2456, 88898, 905, 1846, 802, 33869, 7839,
+    14006, 2860, 2926, 22828, 6844, 9798, 4738, 9265, 11261, 19278, 36513, 93801,
+    8335, 14544, 85266, 9110, 28000, 15137, 4525, 25261, 12717, 7116, 17078, 14497,
+    57339, 74909, 52072, 19305, 4887, 12607, 3580, 6281, 2036, 9362, 8533, 2080,
+    10911, 2925, 3040, 9690, 27731, 8023, 6901, 8702, 6211, 1123, 16307, 18990,
+    64045, 63037, 33380, 6151, 3392, 5449, 3967, 1113, 5095, 51923, 49600, 17099,
+    51483, 17756, 16037, 8135, 30237, 5683, 9992, 7444, 5751, 10284, 20887, 59884,
+    52396, 16103, 67547, 18535, 8006, 7263, 1425, 6878, 14453, 9097, 44072, 76089,
+    68720, 2662, 2629, 923, 6548, 8924, 52194, 622, 1515, 1300, 37523, 44473,
+    36530, 3152, 93924, 3505, 15731, 6542, 14176, 11091, 1686, 11660, 80440, 18836,
+    26132, 5934, 24794, 40229, 3660, 11361, 10191, 8225, 3860, 78413, 17680, 15900,
+    78138, 15653, 5213, 22150, 39500, 10460, 35131, 21563, 43194, 27127, 3697, 20011,
+    24368, 15058, 23658, 8362, 16035, 24583, 52857, 38403, 60456, 81519, 40097, 16522,
+    29722, 21756, 18567, 1736, 48043, 87013, 22456, 23165, 55523, 13097, 50397, 41741,
+    23073, 6401, 86538, 16585, 11622, 2464, 84982, 75516, 36984, 58795, 47217, 59675,
+    5681, 3151, 1271, 887, 5203, 2685, 1849, 72470, 5370, 74063, 27629, 1655,
+    1728, 669, 3682, 3191, 59865, 2712, 1580, 922, 77243, 2990, 78493, 5228,
+    2750, 42711, 44568, 56402, 48236, 38993, 43559, 61250, 32942, 86302, 25310, 26313,
+    81770, 12185, 78382,
+];
+
+/// Slot of the label decision tier.
+const LABEL_SLOT: u8 = 5;
+
+/// Output-head labels of the label decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H18[1]`.
+pub const LABEL_CTX: keryx_verifiable_inference::decision::DecisionCtx = keryx_verifiable_inference::decision::DecisionCtx {
+    head_rank: 248,
+    marker_tok: keryx_verifiable_inference::manifest::NONE,
+    pointer_tok: 271,
+    labels: &GLIDE_9B_LABELS,
+};
+
+/// Decision head of `slot`; `None` for a chat slot.
 pub fn decision_ctx(slot: u8) -> Option<keryx_verifiable_inference::decision::DecisionCtx> {
-    (slot == DECISION_SLOT).then_some(DECISION_CTX)
+    match slot {
+        DECISION_SLOT => Some(DECISION_CTX),
+        LABEL_SLOT => Some(LABEL_CTX),
+        _ => None,
+    }
 }
 
 /// Entries of the stage-2 manifest of `slot` and its product count.
@@ -2075,7 +2170,11 @@ mod tests {
         let pre = prefix_ctx(5).unwrap();
         assert_eq!((p.entry(pre.embd_entry as u64).role, p.entry(pre.norm_entry as u64).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
         assert_eq!((pre.offset, pre.eps, pre.table), (6, 9.999999974752427e-07, prefix_ctx(0).unwrap().table));
-        assert!(decision_ctx(5).is_none());
+        let d = decision_ctx(5).unwrap();
+        let head = c.entry(d.head_rank as u64);
+        assert_eq!((head.role, head.m, head.n_exp, head.glu_form), (manifest::ROLE_OUTPUT, 248_320, 1, manifest::FORM_NONE));
+        assert_eq!((d.pointer_tok, d.labels.len(), d.labels[0], d.labels[25]), (271, 255, 32, 57));
+        assert!(d.labels.iter().all(|&l| (l as u64) < head.m));
     }
 
     #[test]
