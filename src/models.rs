@@ -208,20 +208,20 @@ pub const KEV_4B: ModelSpec = ModelSpec {
     ctx_cap: 32_768,
 };
 
-/// H18 tier-1 model — Qwen3.5-9B-abliterated Q8_0 (huihui-ai abliteration, mradermacher GGUF).
-/// `model_id` MUST equal the node's `QWEN3_5_9B_Q8_MODEL_ID`.
-pub const QWEN3_5_9B_Q8: ModelSpec = ModelSpec {
-    name: "qwen3.5-9b-q8",
+/// H18 tier-1 model — GLiDE-9B Q8_0 (decision model, `pplx-decider`).
+/// `model_id` MUST equal the node's `GLIDE_9B_MODEL_ID`.
+pub const GLIDE_9B: ModelSpec = ModelSpec {
+    name: "glide-9b",
     model_id: [
-        0x25, 0xdd, 0x00, 0x1c, 0xa8, 0x01, 0x70, 0x8f,
-        0xa8, 0x2a, 0x9d, 0x2a, 0x77, 0xe7, 0xba, 0xec,
-        0x4f, 0x27, 0x43, 0xae, 0xbe, 0xe9, 0x9d, 0xc6,
-        0x04, 0xc3, 0xbf, 0xbc, 0xf6, 0x71, 0x64, 0x57,
+        0xd5, 0xa0, 0x88, 0x0f, 0x9f, 0x32, 0x92, 0x33,
+        0xf2, 0xe2, 0x1d, 0xcf, 0x1d, 0xc9, 0xcc, 0x43,
+        0x81, 0x04, 0x80, 0x03, 0x20, 0x09, 0x61, 0xbb,
+        0x9c, 0x47, 0xcd, 0x67, 0x99, 0x5f, 0x71, 0x81,
     ],
     format: ModelFormat::GgufQwen35,
     tokenizer_cid: "",
-    weight_cids: &["QmQtTFMQYvnoZ1ZxNsuth8zzLWoBVKnCDVoW2ViCn8H6na"],
-    dir_name: "Qwen3.5-9B-Q8_0",
+    weight_cids: &["QmciZXM4qf2b73krJvibAsn3CeTH4HxVnW3VPTvcbU4N9N"],
+    dir_name: "GLiDE-9B-Q8_0",
     min_vram_mb: 12_000,
     ctx_floor: 32_768,
     ctx_cap: 32_768,
@@ -390,7 +390,7 @@ pub fn companion(spec: &ModelSpec) -> Option<Companion> {
 }
 
 /// H18 models by tier. Mirror of the node's `POM_TIERS_H18`.
-pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &QWEN3_5_9B_Q8, &GEMMA_4_26B_A4B, &INKLING_2_MINI, &QWEN3_8_27B_TURBO, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
+pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B, &INKLING_2_MINI, &QWEN3_8_27B_TURBO, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
 
 /// Number of tiers of the H18 lineup. MUST equal the node's `H18_TIER_COUNT`.
 pub const H18_TIER_COUNT: usize = 7;
@@ -566,7 +566,7 @@ pub const REGISTRY: &[&ModelSpec] = &[
     &QWEN3_8_27B,
     &KIMI_LINEAR_48B,
     &KEV_4B,
-    &QWEN3_5_9B_Q8,
+    &GLIDE_9B,
     &GEMMA_4_26B_A4B,
     &INKLING_2_MINI,
     &QWEN3_8_27B_TURBO,
@@ -607,7 +607,7 @@ mod tests {
             assert_eq!(crate::pom_v5::pom_v5_pad_tiles(t as u8, daa), crate::pom_v5::POM_V5_PAD_TILES_H18[t]);
         }
         assert_eq!(pom_model_for_tier(daa, Tier::VeryLight).unwrap().model_id, KEV_4B.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::Light).unwrap().model_id, QWEN3_5_9B_Q8.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::Light).unwrap().model_id, GLIDE_9B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, GEMMA_4_26B_A4B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, INKLING_2_MINI.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryHigh).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);

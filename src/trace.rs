@@ -2052,8 +2052,8 @@ mod tests {
     }
     #[test]
     fn h18_slots_match_the_node() {
-        use crate::models::{H18_LINEUP, KEV_4B, QWEN3_5_9B_ABLITERATED, QWEN3_5_9B_Q8};
-        assert_eq!(slot(&QWEN3_5_9B_Q8.model_id, 1), Some(5));
+        use crate::models::{GLIDE_9B, H18_LINEUP, KEV_4B, QWEN3_5_9B_ABLITERATED};
+        assert_eq!(slot(&GLIDE_9B.model_id, 1), Some(5));
         assert_eq!(slot(&KEV_4B.model_id, 0), Some(6));
         assert_eq!(slot(&QWEN3_5_9B_ABLITERATED.model_id, 0), Some(0));
         assert_eq!(slot(&QWEN3_5_9B_ABLITERATED.model_id, 5), None);
