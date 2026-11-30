@@ -20,6 +20,13 @@ pub const GLU_SWIGLU_CLAMP: u8 = 7;
 pub const SWIGLU_CLAMP_LIMIT: f64 = 10.0;
 /// `beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb)` with `beta = SITU_BETA`, `lb = SITU_LINEAR_BETA`.
 pub const GLU_SITU: u8 = 8;
+/// `min(silu(g), L) * clamp(u, -L, L)`, the limit `L = op - GLU_SWIGLU_LIMIT_BASE` (1 to 15).
+pub const GLU_SWIGLU_LIMIT_BASE: u8 = 16;
+
+/// The limit of a `GLU_SWIGLU_LIMIT_BASE` op, `None` for any other op.
+pub fn swiglu_limit(op: u8) -> Option<f64> {
+    (op > GLU_SWIGLU_LIMIT_BASE && op < GLU_SWIGLU_LIMIT_BASE + 16).then(|| (op - GLU_SWIGLU_LIMIT_BASE) as f64)
+}
 pub const SITU_BETA: f64 = 4.0;
 pub const SITU_LINEAR_BETA: f64 = 25.0;
 pub const NONE: u32 = u32::MAX;
@@ -1172,6 +1179,15 @@ pub fn read_file(data: &[u8]) -> Option<Manifest> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swiglu_limit_reads_its_op() {
+        assert_eq!(swiglu_limit(GLU_SWIGLU_LIMIT_BASE + 4), Some(4.0));
+        assert_eq!(swiglu_limit(GLU_SWIGLU_LIMIT_BASE + 7), Some(7.0));
+        for op in [0, GLU_SWIGLU, GLU_GEGLU, GLU_SWIGLU_CLAMP, GLU_SITU, GLU_SWIGLU_LIMIT_BASE, GLU_SWIGLU_LIMIT_BASE + 16] {
+            assert_eq!(swiglu_limit(op), None);
+        }
+    }
+
     #[test]
     fn a_gated_moe_layer_round_trips_and_ungated_layers_keep_their_bytes() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 1.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };

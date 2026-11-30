@@ -398,6 +398,12 @@ fn verify_point_rows(
             let (f, df) = glu(manifest::GLU_SWIGLU, g).ok_or(Fail::Unsupported)?;
             let h = f * u;
             (h, EPS * ((df * u).abs() * rg.scale + f.abs() * ru.scale) + EPS * h.abs())
+        } else if let Some(l) = manifest::swiglu_limit(g_entry.glu_op) {
+            let (s, ds) = glu(manifest::GLU_SWIGLU, rg.y_hat).ok_or(Fail::Unsupported)?;
+            let (f, df) = (s.min(l), ds);
+            let u = ru.y_hat.clamp(-l, l);
+            let h = f * u;
+            (h, EPS * ((df * u).abs() * rg.scale + f.abs() * ru.scale) + EPS * h.abs())
         } else {
             let (f, df) = glu(g_entry.glu_op, rg.y_hat).ok_or(Fail::Unsupported)?;
             let h = f * ru.y_hat;

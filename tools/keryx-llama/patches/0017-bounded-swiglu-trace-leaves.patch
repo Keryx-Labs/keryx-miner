@@ -1,0 +1,34 @@
+--- a/ggml/src/ggml-cuda/q8canon.cu
++++ b/ggml/src/ggml-cuda/q8canon.cu
+@@ -1132,6 +1132,13 @@
+         return;
+     }
+     const ggml_tensor * mm = node->src[0];
++    // an unfused bounded SwiGLU, min(silu(gate), L) * clamp(up, -L, L): its output is the gate's GLU output
++    const bool limited = node->op == GGML_OP_MUL && mm && mm->op == GGML_OP_CLAMP && mm->src[0]
++        && mm->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(mm->src[0]) == GGML_UNARY_OP_SILU && mm->src[0]->src[0];
++    if (limited) {
++        mm = mm->src[0]->src[0];
++    }
++    const bool glu = node->op == GGML_OP_GLU || limited;
+     // a GLU fed by the gate and up views of one fused product
+     if (mm && node->op == GGML_OP_GLU && mm->op == GGML_OP_VIEW && node->src[1] && node->src[1]->op == GGML_OP_VIEW
+         && mm->view_src && mm->view_src == node->src[1]->view_src) {
+@@ -1152,7 +1159,7 @@
+     const q8c_product & p = q8c_current()->prod[r];
+     if (mm->op == GGML_OP_MUL_MAT_ID) {
+         const ggml_tensor * ids = mm->src[2];
+-        if (node->op == GGML_OP_GLU && p.form != 0 && p.layout == Q8C_EXPERTS && ids && node->ne[3] == 1) {
++        if (glu && p.form != 0 && p.layout == Q8C_EXPERTS && ids && node->ne[3] == 1) {
+             const int64_t n_used = node->ne[1], n_leaves = node->ne[2];
+             ggml_cuda_q8c_gather_rows(node->data, Q8C_ROWS, n_leaves, node->ne[0]*sizeof(float), 0, n_used, n_used, 1,
+                                       ids->data, n_used*sizeof(int32_t), ids->nb[1], 2*r + 1,
+@@ -1161,7 +1168,7 @@
+         return;
+     }
+     bool y = false;
+-    if (node->op == GGML_OP_GLU) {
++    if (glu) {
+         y = p.form != 0;
+     } else if (node->op == GGML_OP_ADD && node->src[1]) {
+         const char * bn = node->src[1]->name;
