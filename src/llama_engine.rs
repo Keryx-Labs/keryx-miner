@@ -30,6 +30,7 @@ type CtxAcquireFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type TensorDeviceFn = unsafe extern "C" fn(*mut c_void, usize) -> c_int;
 type CanonBlobFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> usize;
 type WantCanonFn = unsafe extern "C" fn(c_int);
+type FullLastFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type ProbeDeviceFn = unsafe extern "C" fn(c_int) -> c_int;
 type GenTracedFn = unsafe extern "C" fn(
     *mut c_void,
@@ -177,6 +178,7 @@ struct Engine {
     free: FreeFn,
     tensor_device: Option<TensorDeviceFn>,
     canonical_blob: Option<CanonBlobFn>,
+    full_last: Option<FullLastFn>,
     last_error: Option<ErrorFn>,
     gguf: String,
     attempt: u64,
@@ -508,6 +510,7 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
         let last_error = sym::<ErrorFn>(lib, "keryx_llama_last_error");
         let tensor_device = sym::<TensorDeviceFn>(lib, "keryx_llama_tensor_device");
         let canonical_blob = sym::<CanonBlobFn>(lib, "keryx_llama_canonical_blob");
+        let full_last = sym::<FullLastFn>(lib, "keryx_llama_set_full_last");
         if let Some(want) = sym::<WantCanonFn>(lib, "keryx_llama_want_canonical") {
             want(canonical as c_int);
         }
@@ -584,6 +587,7 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
             free,
             tensor_device,
             canonical_blob,
+            full_last,
             last_error,
             gguf: gguf.to_string(),
             attempt,
@@ -1046,6 +1050,19 @@ pub type SeqLayer = [u32; 5];
 
 /// Enables the sequence leaves on the engine hosting `gguf` on `gpu` (`layers` empty: disables
 /// them); returns the sequence leaves per response.
+/// Runs the last layer over every row instead of the output rows only.
+pub fn set_full_last(gguf: &str, gpu: usize, on: bool) -> Result<(), String> {
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf).ok_or_else(|| "no engine hosts this model".to_string())?;
+    let f = e.full_last.ok_or_else(|| "engine lacks keryx_llama_set_full_last".to_string())?;
+    let _native = native();
+    match unsafe { f(e.model, on as c_int) } {
+        0 => Ok(()),
+        rc => Err(engine_error(e, &format!("full last layer switch failed ({rc})"))),
+    }
+}
+
 pub fn seq_configure(gguf: &str, gpu: usize, layers: &[SeqLayer], n_attn: u32, n_recur: u32, seq_heads: u32, interval: u32) -> Result<usize, String> {
     let slot = slot(gpu);
     let mut g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;

@@ -1637,6 +1637,12 @@ fn arm_trace(spec: &ModelSpec, gguf: &str, dev_id: u32, tier: u8, chain: bool, a
         TierManifest::raw_for_tier(tier)
     };
     let Some(manifest) = manifest else { return false };
+    if crate::models::full_last_layer(&spec.model_id) {
+        if let Err(e) = crate::llama_engine::set_full_last(gguf, dev_id as usize, true) {
+            log::warn!("LlmEngine '{}': full last layer unavailable ({}) — answering untraced", spec.name, e);
+            return false;
+        }
+    }
     if !crate::llama_engine::traced_with(gguf, dev_id as usize, manifest) {
         if let Err(e) = crate::llama_engine::trace_configure(gguf, dev_id as usize, manifest) {
             log::warn!("LlmEngine '{}': trace unavailable ({}) — answering untraced", spec.name, e);

@@ -383,6 +383,11 @@ pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
     *model_id == KEV_4B.model_id || *model_id == GLIDE_9B.model_id
 }
 
+/// Whether `model_id` is traced with its last layer run over every row.
+pub fn full_last_layer(model_id: &[u8; 32]) -> bool {
+    *model_id == QWEN3_5_9B_ABLITERATED.model_id || *model_id == GEMMA_4_12B_ABLITERATED.model_id || *model_id == QWEN3_8_27B.model_id
+}
+
 /// Whether `model_id` is one of the Proof-of-Model tier models. DAA-independent — used at startup
 /// to pick a mineable PoM model before any block DAA is known (the tier *index* is then computed
 /// per block via `pom_tier_index`).

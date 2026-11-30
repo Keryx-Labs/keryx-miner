@@ -389,7 +389,12 @@ struct KeryxLlama {
     std::vector<uint32_t> decision_pos;
     std::vector<float> decision_rows;
     bool decision_ok = false;
+    bool full_last = false;         // last layer runs over every row
 };
+
+static void keryx_apply_full_last(KeryxLlama* h) {
+    if (h->ctx) llama_set_embeddings_nextn(h->ctx, h->full_last, false);
+}
 
 static std::string keryx_ctx_info(KeryxLlama* h) {
     if (!h->ctx) return "no context";
@@ -531,6 +536,14 @@ static llama_sampler* keryx_make_sampler(const llama_model* model) {
 }
 
 KERYX_EXPORT int keryx_llama_abi() { return 16; }
+
+KERYX_EXPORT int keryx_llama_set_full_last(KeryxLlama* h, int on) {
+    if (!h) return -1;
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    h->full_last = on != 0;
+    keryx_apply_full_last(h);
+    return 0;
+}
 
 // Reason for the last failed call on this thread; empty when none. Valid until the next call.
 KERYX_EXPORT const char* keryx_llama_last_error() { return keryx_last_error.c_str(); }
@@ -709,6 +722,7 @@ KERYX_EXPORT int keryx_llama_context_acquire(KeryxLlama* h, int n_ctx) {
         keryx_set_error("context", "llama_init_from_model failed for a " + std::to_string(cp.n_ctx) + "-token context");
         return -1;
     }
+    keryx_apply_full_last(h);
     return (int)llama_n_ctx(h->ctx);
 }
 
