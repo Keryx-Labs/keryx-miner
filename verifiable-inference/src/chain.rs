@@ -544,7 +544,7 @@ pub fn verify_chain_point_half(
     };
     let (k, np, n_layers) = (o.input.k, tier.n_products, ctx.n_layers as u64);
     let layer = pl.layer as u64;
-    if !matches!(pl.link, manifest::LINK_HEAD | manifest::LINK_HC_HEAD | manifest::LINK_HC_HEAD_PRE) && layer >= n_layers {
+    if !matches!(pl.link, manifest::LINK_HEAD | manifest::LINK_HC_HEAD | manifest::LINK_HC_HEAD_PRE | manifest::LINK_MIX_HEAD) && layer >= n_layers {
         return Err(Fail::Manifest);
     }
     if half == HALF_PRODUCT {
