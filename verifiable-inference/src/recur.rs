@@ -56,6 +56,22 @@ pub(crate) fn out_projection_input(o: &[f32], gate: &[f32], norm: &[f32], eps: f
     (y, slack)
 }
 
+/// Widens `slack` by the f16 rounding of each block scale: the values were quantized against the
+/// unrounded scale, which matters once the scale falls among f16 subnormals.
+fn scale_slack(x: &[u8], layout: u8, k: usize, first_block: usize, y: &[f64], slack: &mut [f64]) -> Option<()> {
+    if layout == crate::q8::MMQ_D4 {
+        return Some(());
+    }
+    let blocks = crate::q8::blocks(x, layout, k)?;
+    for (i, s) in slack.iter_mut().enumerate() {
+        let d = (blocks.get(first_block + i / 32)?.0 as f64).abs();
+        if d > 0.0 {
+            *s += y.get(i)?.abs() * f16_half_step(d) / d;
+        }
+    }
+    Some(())
+}
+
 fn rms(v: &[f32]) -> f64 {
     libm::sqrt(v.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / v.len().max(1) as f64)
 }
@@ -289,7 +305,10 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     if !b3_verify(&root_p, pshape.n_leaves, 2 * ll.proj as u64, blake3::hash(&op.out.bytes).as_bytes(), &op.out.leaf_path) {
         return Err(Fail::Trace);
     }
-    let (y, slack) = out_projection_input(&rec.o, &gate, &norm, eps, kda, ctx.recur_out_f16);
+    let (y, mut slack) = out_projection_input(&rec.o, &gate, &norm, eps, kda, ctx.recur_out_f16);
+    if ctx.recur_out_f16 {
+        scale_slack(&op.out.bytes, lay, (nv64 * hd64) as usize, h as usize * hd / 32, &y, &mut slack).ok_or(Fail::Shape)?;
+    }
     let dev = block_outliers_within(&op.out.bytes, lay, (nv64 * hd64) as usize, h as usize * hd / 32, &y, &slack, THRESHOLD);
     let ok = dev.is_some_and(|(dv, spare)| dv <= RECUR_OUT_MAX && spare <= RECUR_OUT_SPARE);
     ok.then_some(()).ok_or(Fail::Mismatch)
