@@ -544,7 +544,7 @@ pub fn verify_chain_point_half(
     };
     let (k, np, n_layers) = (o.input.k, tier.n_products, ctx.n_layers as u64);
     let layer = pl.layer as u64;
-    if pl.link != manifest::LINK_HEAD && pl.link != manifest::LINK_HC_HEAD && layer >= n_layers {
+    if !matches!(pl.link, manifest::LINK_HEAD | manifest::LINK_HC_HEAD | manifest::LINK_HC_HEAD_PRE) && layer >= n_layers {
         return Err(Fail::Manifest);
     }
     if half == HALF_PRODUCT {
@@ -621,6 +621,24 @@ pub fn verify_chain_point_half(
             let r = whole_leaf(&o.pos_root, &shape, resid_leaf(np, n_layers - 1, Resid::Out), src, 4 * n_hc * k)?;
             let ku = k as usize;
             let h: Vec<f32> = (0..ku).map(|j| ((0..n_hc as usize).map(|s| r[s * ku + j] as f64).sum::<f64>() / n_hc as f64) as f32).collect();
+            if !(RESID_RMS_MIN..=RESID_RMS_MAX).contains(&rms(&h)) {
+                return Err(Fail::Mismatch);
+            }
+            let (b0, n) = norm_fragment(link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?, k);
+            let w = f32_weights(tier, norm, pl.norm, k, b0 * 32, (n * 32).min(k - b0 * 32))?;
+            fragment_link(&p.x, o.layout, k as usize, &rms_scaled(&h, ctx.eps, 1.0), &w, b0, n)?;
+        }
+        (manifest::LINK_HC_HEAD_PRE, LinkOpening::HcPre { layer: le, src, mixes, base, norm }) if n_layers > 0 && o.input.n_exp == 1 => {
+            let last = n_layers - 1;
+            let (hc, fn_rank, si, bi, _) = hc_half(tier, ctx, last, Resid::Out, le)?;
+            let nh = hc.n_hc as u64;
+            if hc.lag == 0 || pl.src != fn_rank || nh == 0 {
+                return Err(Fail::Manifest);
+            }
+            let r = hc_streams(tier, ctx, &o.pos_root, &shape, src, Some(resid_leaf(np, last, Resid::Out)), nh, k, tok)?;
+            let mix = hc_mix_at(tier, &o.pos_root, &shape, &hc, fn_rank, mixes, si, (base, bi))?;
+            let ku = k as usize;
+            let h: Vec<f32> = (0..ku).map(|j| (0..nh as usize).map(|s| mix.pre[s] * r[s * ku + j] as f64).sum::<f64>() as f32).collect();
             if !(RESID_RMS_MIN..=RESID_RMS_MAX).contains(&rms(&h)) {
                 return Err(Fail::Mismatch);
             }

@@ -74,6 +74,9 @@ pub const LINK_MIX_HEAD: u8 = 26;
 /// Input `y[h * d + j] * sigmoid(g[h])`: `y` the output of the per-head product `src` (`d` rows per
 /// head), `g` the output of the gate product `norm` (one value per head), at the same position.
 pub const LINK_HEAD_GATED: u8 = 27;
+/// Head input `rms_norm(sum pre_i R_i) * norm` of a single-pass hyper-connection model: `R` the
+/// streams of the last layer, `pre` from its FFN mix, product `src`.
+pub const LINK_HC_HEAD_PRE: u8 = 28;
 
 const TAG_NONE: u8 = 0;
 const TAG_PRODUCT: u8 = 1;

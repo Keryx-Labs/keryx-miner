@@ -1267,7 +1267,7 @@ fn link_leaf(m: &TierManifest, ctx: &ChainCtx, g_rank: u64) -> Option<Option<u32
         manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE if layer == 0 => None,
         manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE => Some(chain::resid_leaf(np, layer - 1, Resid::Out) as u32),
         manifest::LINK_HC_FFN_IN | manifest::LINK_HC_FFN_PRE => Some(chain::resid_leaf(np, layer, Resid::Attn) as u32),
-        manifest::LINK_HC_HEAD => Some(chain::resid_leaf(np, ctx.n_layers.checked_sub(1)? as u64, Resid::Out) as u32),
+        manifest::LINK_HC_HEAD | manifest::LINK_HC_HEAD_PRE => Some(chain::resid_leaf(np, ctx.n_layers.checked_sub(1)? as u64, Resid::Out) as u32),
         // a mix opens several leaves, all drawn as extra captures
         manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD => None,
         _ => return None,
@@ -1317,7 +1317,7 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
     for i in 0..POINTS {
         let p = draw_point(m, rec.n_prompt, rec.n_pos, seed, i)?;
         if let Chain::Product(pl) = m.entry(p.g_rank).chain {
-            if matches!(pl.link, manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE) && pl.src != manifest::NONE {
+            if matches!(pl.link, manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE | manifest::LINK_HC_HEAD_PRE) && pl.src != manifest::NONE {
                 extra.push((p.t, 2 * pl.src + 1));
             }
             if pl.link == manifest::LINK_HEAD_GATED {
@@ -1611,6 +1611,21 @@ pub fn chain_opening(
                         None => (Default::default(), Default::default()),
                     };
                     LinkOpening::HcPre { layer, src, mixes, base, norm: norm_fragment(m, index, pl.norm as u64, block?)? }
+                }
+            }
+            (manifest::LINK_HC_HEAD_PRE, Some(l)) => {
+                let last = ctx.n_layers.checked_sub(1)? as u64;
+                let hc = match m.entry(ctx.layer_base as u64 + last).chain {
+                    Chain::Layer(ll) => ll.hc?,
+                    _ => return None,
+                };
+                let n_mix = (2 + hc.n_hc as u64) * hc.n_hc as u64;
+                LinkOpening::HcPre {
+                    layer: m.entry_opening(ctx.layer_base as u64 + last),
+                    src: HcSource::Streams(leaf_bytes(rec, p.t, *l, cap(p.t, *l)?)),
+                    mixes: leaf_bytes(rec, p.t, 2 * pl.src + 1, cap(p.t, 2 * pl.src + 1)?),
+                    base: bytes_range(m, index, hc.ffn_base as u64, 0, 4 * n_mix)?,
+                    norm: norm_fragment(m, index, pl.norm as u64, block?)?,
                 }
             }
             (manifest::LINK_ENGRAM, None) => crate::trace_dsv41::engram_link(m, rec, tokens, pl.layer as u64, p.t, block?)?,
@@ -2223,7 +2238,7 @@ mod tests {
         let p = TierManifest::for_tier(11).unwrap();
         assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("5d6dbd559b8ebec66eddf5f27e0960b4f1635bc66737f387dc9c603ac0929cc1", 548, 546));
         let a = TierManifest::for_attn(11).unwrap();
-        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("052db103acd8cb484ce254595b484333dd1c3ab50086a8f86fc7cf6d18325a49", 962, 546));
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("e89697a3a85086d49085d8204378a1c02a479a862697270c32cf40ad78b00e98", 962, 546));
         let c = a.chain.unwrap();
         assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
         assert_eq!(a.n_leaves(), 1224);
