@@ -393,7 +393,7 @@ fn nvidia_driver_major(version: &str) -> Option<u32> {
 /// The VRAM floor of a tier is its model's `min_vram_mb`.
 ///
 /// Power thresholds empirically derived: Xid 32 observed at ≤300W on RTX 3090 with 32B GGUF.
-fn check_gpu_power_limit(needs_high: bool, needs_very_high: bool) {
+fn check_gpu_power_limit(tier: keryx_miner::models::Tier) {
     let output = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=power.limit,power.max_limit,memory.total", "--format=csv,noheader,nounits"])
         .output();
@@ -424,15 +424,8 @@ fn check_gpu_power_limit(needs_high: bool, needs_very_high: bool) {
     // Insufficient VRAM means GPU inference for this tier will OOM. This is non-fatal — a
     // host/CPU path can still serve it — so warn rather than error, and do NOT then claim the
     // model is "ready" on the same GPU (the contradictory ERROR-then-ready pair).
-    use keryx_miner::models::{spec_for_tier, Tier};
-    let (spec, flag) = if needs_very_high {
-        (spec_for_tier(Tier::VeryHigh), "--very-high")
-    } else if needs_high {
-        (spec_for_tier(Tier::High), "--high")
-    } else {
-        (spec_for_tier(Tier::Default), "default")
-    };
-    let model_label = format!("{} ({})", spec.dir_name, flag);
+    let spec = keryx_miner::models::spec_for_tier(tier);
+    let model_label = format!("{} ({})", spec.dir_name, tier_flag(tier));
     let min_vram_mb = spec.min_vram_mb;
 
     if vram_mb < min_vram_mb {
@@ -465,6 +458,21 @@ fn pom_tier_ladder() -> &'static [(keryx_miner::models::Tier, u64)] {
         (keryx_miner::models::Tier::Light, 11_000),
         (keryx_miner::models::Tier::VeryLight, 7_000),
     ]
+}
+
+/// Command-line name of a tier.
+fn tier_flag(t: keryx_miner::models::Tier) -> &'static str {
+    use keryx_miner::models::Tier::*;
+    match t {
+        VeryLight => "--very-light",
+        Light => "--light",
+        Default => "default",
+        High => "--high",
+        VeryHigh => "--very-high",
+        Ultra => "--ultra",
+        VeryUltra => "--very-ultra",
+        Max => "--max",
+    }
 }
 
 /// Ordinal rank of a tier (VeryLight=0 … Max=7), for the "≤ ceiling" comparison.
@@ -1275,14 +1283,7 @@ async fn run() -> Result<(), Error> {
             raw.trim()
         );
     }
-    let forced_max_rank = forced_tiers.iter().flatten().map(|t| tier_rank(*t)).max();
 
-    // Warn if GPU power limit is below safe threshold for the selected model tier.
-    // Low PL causes CUDA FIFO instability (Xid 32) under large GEMM workloads.
-    check_gpu_power_limit(
-        opt.high || opt.very_high || forced_max_rank.is_some_and(|r| r >= 3),
-        opt.very_high || forced_max_rank.is_some_and(|r| r >= 4),
-    );
 
     let tier = if opt.max {
         info!("--max mode: tier 7 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::Max).dir_name);
@@ -1321,6 +1322,9 @@ async fn run() -> Result<(), Error> {
         }
     }
     let pom_assignments = assign_pom_tiers(tier, &forced_tiers);
+    check_gpu_power_limit(
+        pom_assignments.iter().find(|(id, _, _)| *id == 0).or(pom_assignments.first()).map_or(tier, |(_, t, _)| *t),
+    );
     // The served/announced lineup (ai:cap) = the current-era models across all GPUs.
     let specs = lineup_from_assignments(&pom_assignments, tier);
     keryx_miner::llm::init_supported(specs);
