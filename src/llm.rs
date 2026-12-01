@@ -1182,9 +1182,37 @@ fn open_attention(
     verify(&op).map_err(|e| format!("attention phase {e:?} at layer {}, position {}, path {path:?}", d.layer, d.t))?;
     let body = op.encode();
     if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
-        return Err(format!("attention opening of {} B over the cap", body.len()));
+        return Err(format!("attention opening of {} B over the cap (path {path:?}; {})", body.len(), attn_size_breakdown(&op, body.len())));
     }
     Ok(body)
+}
+
+/// Bytes each field of an attention opening takes, largest first.
+fn attn_size_breakdown(op: &keryx_verifiable_inference::opening::AttnOpening, total: usize) -> String {
+    use keryx_verifiable_inference::opening::AttnOpening;
+    let without = |f: &dyn Fn(&mut AttnOpening)| {
+        let mut o = op.clone();
+        f(&mut o);
+        total.saturating_sub(o.encode().len())
+    };
+    let mut parts: Vec<(&str, usize)> = vec![
+        ("kcache", without(&|o| o.kcache = Default::default())),
+        ("vcache", without(&|o| o.vcache = Default::default())),
+        ("partials", without(&|o| o.partials.clear())),
+        ("parent", without(&|o| { o.parent.clear(); o.parent_path.clear(); })),
+        ("sel", without(&|o| o.sel = None)),
+        ("rel", without(&|o| o.rel = None)),
+        ("q", without(&|o| o.q.clear())),
+        ("absorb", without(&|o| o.absorb.clear())),
+        ("anchor", without(&|o| { o.anchor_k.clear(); o.anchor_v.clear(); o.anchor_pos_path.clear(); })),
+        ("norms", without(&|o| o.norms.clear())),
+        ("out", without(&|o| o.out = Default::default())),
+        ("lse", without(&|o| o.lse = Default::default())),
+        ("entries", without(&|o| { o.layer = Default::default(); o.q_entry = Default::default(); o.o_entry = Default::default(); })),
+        ("pos_path", without(&|o| o.pos_path.clear())),
+    ];
+    parts.sort_by(|a, b| b.1.cmp(&a.1));
+    parts.iter().filter(|p| p.1 > 0).map(|(n, b)| format!("{n} {b}")).collect::<Vec<_>>().join(", ")
 }
 
 /// The compressed attention opening of the draw of `seed` at the phase of `path`, `prev` the
