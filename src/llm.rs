@@ -994,6 +994,19 @@ fn fatal(detail: &str) -> ! {
 }
 
 /// Cuts `text` to the longest answer the request's token budget allows, on a char boundary.
+/// The answer without the turn-closing marker a model emits before its end-of-generation token.
+fn strip_turn_end(name: &str, mut text: String) -> String {
+    let marker = match name {
+        "inkling-2-mini" => "<|end_message|>",
+        _ => return text,
+    };
+    let kept = text.trim_end().strip_suffix(marker).map(str::len);
+    if let Some(len) = kept {
+        text.truncate(len);
+    }
+    text
+}
+
 fn truncate_answer(mut text: String, max_tokens: usize) -> String {
     let cap = keryx_verifiable_inference::shape::max_answer_len(max_tokens.min(u32::MAX as usize) as u32).min(usize::MAX as u64) as usize;
     if text.len() > cap {
@@ -1975,7 +1988,7 @@ fn run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usize, traced: O
     match outcome {
         Ok((text, trace)) if trace.is_some() || !text.trim().is_empty() => {
             mark_model_available(model_id, "generation_success");
-            Some(Generated { text: truncate_answer(text, max_tokens), decision: None, trace, device: dev_id })
+            Some(Generated { text: truncate_answer(strip_turn_end(spec.name, text), max_tokens), decision: None, trace, device: dev_id })
         }
         Ok(_) => {
             log::warn!("LlmEngine '{}': llama generate returned an empty answer — response dropped", spec.name);
@@ -2163,6 +2176,13 @@ pub fn open_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling_turn_end_is_stripped() {
+        assert_eq!(strip_turn_end("inkling-2-mini", "Salut !<|end_message|>".into()), "Salut !");
+        assert_eq!(strip_turn_end("inkling-2-mini", "a <|end_message|> b".into()), "a <|end_message|> b");
+        assert_eq!(strip_turn_end("gemma-4-26b-a4b", "x<|end_message|>".into()), "x<|end_message|>");
+    }
 
     fn stage2_opening(x: &[usize], streams: usize) -> keryx_verifiable_inference::opening::Opening {
         use keryx_verifiable_inference::opening::{EntryOpening, HcSource, LeafBytes, LinkOpening, Opening, Point, PrefixPoint};
