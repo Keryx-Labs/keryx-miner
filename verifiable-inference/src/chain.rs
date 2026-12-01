@@ -2408,7 +2408,7 @@ fn attn_site(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op
         let start = if a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
         (start, 2 * (hd / 32 * 34), hd)
     };
-    let (c, b) = crate::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some()).ok_or(Fail::Manifest)?;
+    let (c, b) = crate::attn_blocks::layer_block_params_out(row, partial_len(dv), ll.rel.is_some(), a.n_head as usize * dv).ok_or(Fail::Manifest)?;
     let tree = BlockTree::new(start, t + 1, c, b).ok_or(Fail::Manifest)?;
     let keep = match (&ll.dsa, &op.sel) {
         (None, None) => None,

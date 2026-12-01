@@ -176,7 +176,7 @@ fn comp_site(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op
             ids
         }
     };
-    let (cl, b) = crate::attn_blocks::block_params(COMP_ROW_COST, crate::attn_blocks::partial_len(hd as usize)).ok_or(Fail::Manifest)?;
+    let (cl, b) = crate::attn_blocks::block_params_out(COMP_ROW_COST, crate::attn_blocks::partial_len(hd as usize), a.n_head as usize * hd as usize).ok_or(Fail::Manifest)?;
     let tree = crate::attn_blocks::BlockTree::new(0, n_w + sel.len() as u64, cl, b).ok_or(Fail::Manifest)?;
     Ok(CompSite { a, c, t, qh, w0, n_w, sel, tree, d })
 }

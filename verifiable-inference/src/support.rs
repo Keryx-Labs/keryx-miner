@@ -2,7 +2,7 @@
 //! depend only on the manifest and the draw, never on an opening.
 
 use crate::attn::Prep;
-use crate::attn_blocks::{BlockTree, block_params, partial_len};
+use crate::attn_blocks::{BlockTree, partial_len};
 use crate::chain::{ChainCtx, gqa_shape, seq_layout};
 use crate::manifest::{self, AttnLinks, Chain, Entry, LayerLinks, RecurLinks};
 use crate::merkle::B3_CHUNK;
@@ -70,7 +70,7 @@ fn attn_layer<'a>(
     }
     let mla = a.mla_rank != 0;
     let (row, dv) = if mla { (hd / 32 * 34, a.mla_rank as usize) } else { (2 * (hd / 32 * 34), hd) };
-    let (c, b) = crate::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some()).ok_or("block parameters")?;
+    let (c, b) = crate::attn_blocks::layer_block_params_out(row, partial_len(dv), ll.rel.is_some(), a.n_head as usize * dv).ok_or("block parameters")?;
     for t in [0, 1, n_pos_max / 2, n_pos_max - 1] {
         let start = if !mla && a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
         BlockTree::new(start, t + 1, c, b).ok_or(format!("block tree at {t}"))?;
@@ -127,7 +127,7 @@ fn comp_attn_layer<'a>(entry: &impl Fn(u32) -> Result<&'a Entry, String>, ctx: &
     if a.n_head == 0 || a.n_head_kv != 1 || a.v != none || a.mla_rank != 0 || hd == 0 || !hd.is_multiple_of(32) || a.swa_window == 0 || a.n_rot as usize > hd {
         return Err("compressed attention shape".into());
     }
-    let (cl, b) = block_params(crate::dsv41::COMP_ROW_COST, partial_len(hd)).ok_or("block parameters")?;
+    let (cl, b) = crate::attn_blocks::block_params_out(crate::dsv41::COMP_ROW_COST, partial_len(hd), a.n_head as usize * hd).ok_or("block parameters")?;
     BlockTree::new(0, a.swa_window as u64 + c.n_top as u64, cl, b).ok_or("block tree")?;
     if entry(a.q)?.m != a.n_head as u64 * hd as u64 {
         return Err("query width".into());

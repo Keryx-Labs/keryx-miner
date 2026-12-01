@@ -55,6 +55,30 @@ pub fn layer_block_params(row_bytes: usize, partial_bytes: usize, rel: bool) -> 
     block_params_in(row_bytes, partial_bytes, if rel { budget().min(REL_BLOCK_BUDGET) } else { budget() })
 }
 
+/// Output row length past which the output phase gives its bytes back from the phase budget.
+pub const OUT_ALLOWANCE: usize = 24 * 1024;
+
+/// Bytes of the output row of an attention layer whose output projection reads `out_k` values.
+pub const fn out_row_len(out_k: usize) -> usize {
+    out_k / 32 * 36
+}
+
+fn out_budget(budget: usize, out_k: usize) -> usize {
+    let out = out_row_len(out_k);
+    if out > OUT_ALLOWANCE { budget.saturating_sub(out) } else { budget }
+}
+
+/// [`layer_block_params`] of a layer whose output projection reads `out_k` values.
+pub fn layer_block_params_out(row_bytes: usize, partial_bytes: usize, rel: bool, out_k: usize) -> Option<(u64, u64)> {
+    let b = if rel { budget().min(REL_BLOCK_BUDGET) } else { budget() };
+    block_params_in(row_bytes, partial_bytes, out_budget(b, out_k))
+}
+
+/// [`block_params`] of a layer whose output projection reads `out_k` values.
+pub fn block_params_out(row_bytes: usize, partial_bytes: usize, out_k: usize) -> Option<(u64, u64)> {
+    block_params_in(row_bytes, partial_bytes, out_budget(budget(), out_k))
+}
+
 fn block_params_in(row_bytes: usize, partial_bytes: usize, budget: usize) -> Option<(u64, u64)> {
     let fit = |unit: usize| {
         let mut n = 1usize;

@@ -429,8 +429,9 @@ impl CompAttnDraw {
     }
 
     pub fn tree(&self) -> Option<keryx_verifiable_inference::attn_blocks::BlockTree> {
-        use keryx_verifiable_inference::attn_blocks::{block_params, partial_len, BlockTree};
-        let (cl, b) = block_params(keryx_verifiable_inference::dsv41::COMP_ROW_COST, partial_len(self.a.head_dim as usize))?;
+        use keryx_verifiable_inference::attn_blocks::{block_params_out, partial_len, BlockTree};
+        let hd = self.a.head_dim as usize;
+        let (cl, b) = block_params_out(keryx_verifiable_inference::dsv41::COMP_ROW_COST, partial_len(hd), self.a.n_head as usize * hd)?;
         BlockTree::new(0, self.n_w + self.ids.as_ref()?.len() as u64, cl, b)
     }
 

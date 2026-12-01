@@ -179,7 +179,7 @@ pub fn draw_attn(m: &TierManifest, rec: &TraceRecord, seed: &Hash) -> Option<Att
     let start = if !mla && a.swa_window > 0 { (t + 1).saturating_sub(a.swa_window as u64) } else { 0 };
     let row = a.head_dim as usize / 32 * 34;
     let (row, dv) = if mla { (row, a.mla_rank as usize) } else { (2 * row, a.head_dim as usize) };
-    let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params(row, partial_len(dv), ll.rel.is_some())?;
+    let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params_out(row, partial_len(dv), ll.rel.is_some(), a.n_head as usize * dv)?;
     let tree = BlockTree::new(start, t + 1, c, b)?;
     let proj = if mla && a.out != manifest::NONE { a.out } else { ll.proj };
     let dsa = ll.dsa.map(|x| (x, chain::sel_leaf(m.n_products as u64, ctx.n_layers as u64, chain::n_router(&ctx), x.sel as u64) as u32));
@@ -829,14 +829,16 @@ mod tests {
                 let Some((a, rel)) = layer_links(&m, l).and_then(|ll| Some((ll.attn?, ll.rel.is_some()))) else { continue };
                 let row = a.head_dim as usize / 32 * 34;
                 let (row, dv) = if a.mla_rank > 0 { (row, a.mla_rank as usize) } else { (2 * row, a.head_dim as usize) };
-                let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params(row, partial_len(dv), rel).unwrap_or_else(|| panic!("tier {tier} layer {l}: no block parameters"));
+                let (c, b) = keryx_verifiable_inference::attn_blocks::layer_block_params_out(row, partial_len(dv), rel, a.n_head as usize * dv).unwrap_or_else(|| panic!("tier {tier} layer {l}: no block parameters"));
+                let out = keryx_verifiable_inference::attn_blocks::out_row_len(a.n_head as usize * dv);
+                assert!(ctx.recur_out_f16 || out <= keryx_verifiable_inference::attn_blocks::OUT_ALLOWANCE, "tier {tier} layer {l}: pre-H18 output row of {out} B");
                 let start = 32_768u64.saturating_sub(if a.swa_window > 0 { a.swa_window as u64 } else { 32_768 });
                 let depth = BlockTree::new(start, 32_768, c, b).unwrap().depth();
                 assert!(depth <= 2, "tier {tier} layer {l}: depth {depth}");
-                shapes.insert((a.head_dim, a.mla_rank, a.swa_window, c, b, depth + 1));
+                shapes.insert((a.head_dim, a.mla_rank, a.swa_window, c, b, depth + 1, out));
             }
             assert!(!shapes.is_empty(), "tier {tier}: no attention layer");
-            eprintln!("tier {tier}: (head_dim, mla_rank, window, c, b, phases at 32k) {shapes:?}");
+            eprintln!("tier {tier}: (head_dim, mla_rank, window, c, b, phases at 32k, out bytes) {shapes:?}");
         }
     }
 
