@@ -29,6 +29,7 @@ use crate::pow::BlockSeed::PartialBlock;
 use crate::{miner::MinerManager, Error, Uint256};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
+use keryx_miner::models::pom_tier_index;
 use log::{debug, error, info, warn};
 use statum_codec::NewLineJsonCodec;
 use std::sync::OnceLock;
@@ -217,8 +218,8 @@ pub struct StratumHandler {
     openings_pending: Arc<Mutex<HashSet<u32>>>,
     /// DAA score of the last pool job.
     last_daa: u64,
-    /// Models last declared to the pool, and when.
-    declared: Option<(Vec<String>, Instant)>,
+    /// Model IDs and trace capability last declared to the pool, and when.
+    declared: Option<(ModelAnnouncement, Instant)>,
     /// Ids of the `mining.hello` and `mining.telemetry` lines; their replies are never acted upon.
     info_ids: HashSet<u32>,
     /// When the last job arrived (or the connection opened).
@@ -264,11 +265,11 @@ impl Client for StratumHandler {
 
         self.declared = None;
         self.declare_models().await?;
-        let ready = traceable_model();
+        let ready = self.declared.as_ref().and_then(|(announcement, _)| announcement.trace_model);
         let model = match ready {
-            Some(id) => serde_json::json!({
+            Some((id, tier)) => serde_json::json!({
                 "loaded": true,
-                "tier": keryx_miner::models::pom_tier_index(&id, u64::MAX),
+                "tier": tier,
                 "model_id": hex::encode(id),
             }),
             None => serde_json::json!({ "loaded": false }),
@@ -838,28 +839,33 @@ impl StratumHandler {
         }
     }
 
-    /// Declares the loaded models when they changed, when none were declared on this connection,
-    /// or every `REDECLARE_EVERY`; an empty list clears what the pool holds for this worker.
+    /// Refresh the declaration when the models or their trace capability change, or after
+    /// the periodic refresh interval. An empty list clears the worker's models at the pool.
     async fn declare_models(&mut self) -> Result<(), Error> {
-        let mut ids: Vec<String> = keryx_miner::llm::loaded_model_ids().into_iter().map(hex::encode).collect();
-        ids.sort();
-        let changed = self.declared.as_ref().is_none_or(|(prev, _)| *prev != ids);
+        let announcement = ModelAnnouncement::new(keryx_miner::llm::loaded_model_ids(), self.last_daa);
+        let changed = self.declared.as_ref().is_none_or(|(prev, _)| *prev != announcement);
         if !changed && self.declared.as_ref().is_some_and(|(_, at)| at.elapsed() < REDECLARE_EVERY) {
             return Ok(());
         }
         if changed {
-            info!("Inference: declaring {} model(s) to the pool", ids.len());
+            info!("Inference: declaring {} model(s) to the pool", announcement.ids.len());
         }
         self.send_channel
             .send(StratumLine {
                 id: None,
-                payload: StratumLinePayload::StratumCommand(StratumCommand::MiningDeclareCapabilities(ids.clone())),
+                payload: StratumLinePayload::StratumCommand(StratumCommand::MiningDeclareCapabilities(
+                    announcement.ids.clone(),
+                )),
                 jsonrpc: Some("2.0".into()),
                 error: None,
             })
             .await?;
         if self.declared.is_some() {
-            let telemetry = serde_json::json!({ "v": 1, "trace": u8::from(traceable_model().is_some()), "models": ids });
+            let telemetry = serde_json::json!({
+                "v": 1,
+                "trace": u8::from(announcement.trace_model.is_some()),
+                "models": announcement.ids,
+            });
             let id = self.last_stratum_id.fetch_add(1, Ordering::SeqCst);
             note_pending(&mut self.info_ids, id);
             self.send_channel
@@ -871,7 +877,7 @@ impl StratumHandler {
                 })
                 .await?;
         }
-        self.declared = Some((ids, Instant::now()));
+        self.declared = Some((announcement, Instant::now()));
         Ok(())
     }
 
@@ -983,12 +989,9 @@ impl StratumHandler {
 
     /// Why `request` cannot be served whatever the GPU state, checked before it waits in the queue.
     async fn early_refusal(&self, request: &AiRequest) -> Option<&'static str> {
-        let t = request.trace?;
-        if !t.chain {
-            return Some("untraced-chain answers are not served");
-        }
-        if keryx_miner::models::pom_tier_index(&request.model_id, u64::MAX) != Some(t.tier) {
-            return Some("trace tier does not match the model");
+        request.trace?;
+        if let Some(reason) = trace_refusal(request, self.last_daa) {
+            return Some(reason);
         }
         let traces = self.pool_traces.lock().await;
         if traces.contains_key(&request.request_hash.to_ascii_lowercase()) {
@@ -1058,16 +1061,12 @@ impl StratumHandler {
 
     async fn start_ai_request(&mut self, request: AiRequest, queued_at: u64, miner: &mut MinerManager) {
         let daa = self.last_daa;
-        // The pool decides the tracing: no trace object means an untraced answer.
+        // A queued request may have crossed a model activation while it waited.
+        if let Some(reason) = trace_refusal(&request, daa) {
+            self.refuse(&request, reason);
+            return;
+        }
         let (tier, chain, attention) = match request.trace {
-            Some(t) if !t.chain => {
-                self.refuse(&request, "untraced-chain answers are not served");
-                return;
-            }
-            Some(t) if keryx_miner::models::pom_tier_index(&request.model_id, u64::MAX) != Some(t.tier) => {
-                self.refuse(&request, "trace tier does not match the model");
-                return;
-            }
             Some(t) => (Some(t.tier), t.chain, t.attention),
             None => (None, false, false),
         };
@@ -1645,11 +1644,31 @@ fn replay_order(d: &audit::PoolDraw) -> (bool, u64) {
     (d.path.is_empty(), d.deadline_daa)
 }
 
-/// A loaded model that is ready and has a tier, which this worker can trace.
-fn traceable_model() -> Option<[u8; 32]> {
-    keryx_miner::llm::loaded_model_ids()
-        .into_iter()
-        .find(|id| keryx_miner::llm::is_model_ready(id) && keryx_miner::models::pom_tier_index(id, u64::MAX).is_some())
+#[derive(Debug, PartialEq, Eq)]
+struct ModelAnnouncement {
+    ids: Vec<String>,
+    trace_model: Option<([u8; 32], u8)>,
+}
+
+impl ModelAnnouncement {
+    fn new(loaded: Vec<[u8; 32]>, job_daa: u64) -> Self {
+        let trace_model = loaded.iter().find_map(|id| pom_tier_index(id, job_daa).map(|tier| (*id, tier)));
+        let mut ids: Vec<_> = loaded.into_iter().map(hex::encode).collect();
+        ids.sort();
+        Self { ids, trace_model }
+    }
+}
+
+fn trace_refusal(request: &AiRequest, job_daa: u64) -> Option<&'static str> {
+    let trace = request.trace?;
+    if !trace.chain {
+        return Some("untraced-chain answers are not served");
+    }
+    // Requests received before the first job wait in the queue until its DAA is known.
+    if job_daa != 0 && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
+        return Some("trace tier does not match the model");
+    }
+    None
 }
 
 /// The opening request `draw` answers.
@@ -1693,6 +1712,58 @@ mod tests {
 
     fn draw(rh: &str, txid: u8, seed: u8, path: Vec<u64>, deadline: u64) -> audit::PoolDraw {
         audit::PoolDraw::new(rh.into(), [txid; 32], [seed; 32], deadline, 0, audit::PIECES_ALL, path)
+    }
+
+    #[test]
+    fn inference_announcement_refreshes_on_first_job_and_h18() {
+        use keryx_miner::models::{GEMMA_4_12B_ABLITERATED, GEMMA_4_26B_A4B};
+
+        let h18 = keryx_miner::pom::h18_activation_daa();
+        let legacy = GEMMA_4_12B_ABLITERATED.model_id;
+        let next = GEMMA_4_26B_A4B.model_id;
+        let unknown = ModelAnnouncement::new(vec![legacy, next], 0);
+        let before = ModelAnnouncement::new(vec![legacy, next], h18 - 1);
+        let after = ModelAnnouncement::new(vec![legacy, next], h18);
+
+        assert_eq!(unknown.trace_model, None);
+        assert_eq!(before.trace_model, Some((legacy, 2)));
+        assert_eq!(after.trace_model, Some((next, 2)));
+        assert_eq!(unknown.ids, before.ids);
+        assert_eq!(before.ids, after.ids);
+        assert_ne!(unknown, before);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn trace_requests_use_the_active_model_and_tier() {
+        use keryx_miner::models::{GEMMA_4_12B_ABLITERATED, GEMMA_4_26B_A4B};
+
+        let h18 = keryx_miner::pom::h18_activation_daa();
+        let request = |model_id, tier| {
+            let hash = "ab".repeat(32);
+            AiRequest::parse(AiRequestParams::WithExt((
+                hash.clone(),
+                hash.clone(),
+                hash,
+                hex::encode(model_id),
+                BASE64.encode("Describe a leaf."),
+                24,
+                "0".into(),
+                serde_json::json!({ "trace": { "tier": tier, "chain": true } }),
+            )))
+            .unwrap()
+        };
+        let legacy = request(GEMMA_4_12B_ABLITERATED.model_id, 2);
+        let next = request(GEMMA_4_26B_A4B.model_id, 2);
+        let wrong_tier = request(GEMMA_4_26B_A4B.model_id, 1);
+        let mismatch = Some("trace tier does not match the model");
+
+        assert_eq!(trace_refusal(&legacy, 0), None);
+        assert_eq!(trace_refusal(&legacy, h18 - 1), None);
+        assert_eq!(trace_refusal(&next, h18 - 1), mismatch);
+        assert_eq!(trace_refusal(&legacy, h18), mismatch);
+        assert_eq!(trace_refusal(&next, h18), None);
+        assert_eq!(trace_refusal(&wrong_tier, h18), mismatch);
     }
 
     #[test]
