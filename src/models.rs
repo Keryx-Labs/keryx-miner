@@ -643,12 +643,10 @@ mod tests {
         assert_eq!(reachable_gates(vec![54_766_000, 59_009_037, 59_009_037], Some(66_000_000)), vec![59_009_037]);
     }
 
-    /// The per-block tier table — mirror of the node's `POM_TIERS_H14` order. `u64::MAX - 1` sits
-    /// at/after every scheduled gate on any network, so this exercises the table without touching
-    /// the global testnet switch.
+    /// The per-block tier table just before H18 mirrors the node's `POM_TIERS_H14` order.
     #[test]
-    fn tier_table_mirrors_node() {
-        let daa = u64::MAX - 1;
+    fn pre_h18_tier_table_mirrors_node() {
+        let daa = crate::pom::h18_activation_daa() - 1;
         assert_eq!(pom_tier_index(&QWEN3_5_9B_ABLITERATED.model_id, daa), Some(0));
         assert_eq!(pom_tier_index(&GLM_4_9B_0414.model_id, daa), Some(1));
         assert_eq!(pom_tier_index(&GEMMA_4_12B_ABLITERATED.model_id, daa), Some(2));
