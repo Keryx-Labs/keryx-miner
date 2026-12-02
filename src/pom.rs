@@ -1599,6 +1599,8 @@ const TESTNET_H15_ACTIVATION_DAA: u64 = 1;
 pub const H16_ACTIVATION_DAA: u64 = 147_000_000;
 /// Testnet H16 gate. MUST equal the node's `TESTNET_H16_ACTIVATION_DAA`.
 const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
+/// Mainnet H18 gate. MUST equal the node's `H18_ACTIVATION_DAA`.
+pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
 const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 
@@ -1739,7 +1741,7 @@ pub fn private_inference_activation_daa() -> u64 {
 /// H18 lineup gate: the tier models of `models::pom_model_for_tier` and their per-tier rules.
 /// MUST equal the node's `h18_activation`; `u64::MAX` until it is scheduled.
 pub fn h18_activation_daa() -> u64 {
-    gate(u64::MAX, TESTNET_H18_ACTIVATION_DAA)
+    gate(H18_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA)
 }
 
 /// Verifiable-inference gate. At/after this score an AiResponse carries its trace commitment
