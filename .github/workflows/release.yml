@@ -81,7 +81,7 @@ jobs:
         with:
           cuda: ${{ env.CUDA_VERSION }}
           method: network
-          sub-packages: '["nvcc", "cudart-dev", "driver-dev", "cuobjdump"]'
+          sub-packages: '["nvcc", "cudart-dev", "driver-dev", "nvml-dev", "cuobjdump"]'
           non-cuda-sub-packages: '["libcublas-dev", "libcurand-dev"]'
 
       - name: Cache the cargo registry
@@ -201,7 +201,7 @@ jobs:
         with:
           cuda: ${{ env.CUDA_VERSION }}
           method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cuobjdump", "visual_studio_integration"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev", "cuobjdump", "visual_studio_integration"]'
 
       - name: Cache the cargo registry
         uses: actions/cache@v6
