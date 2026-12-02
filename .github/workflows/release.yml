@@ -73,8 +73,10 @@ jobs:
           mkdir -p "$HOME/protoc" && unzip -q -o protoc.zip -d "$HOME/protoc" && rm protoc.zip
           echo "$HOME/protoc/bin" >> "$GITHUB_PATH"
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
 
       - name: Install CUDA toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
@@ -193,8 +195,10 @@ jobs:
           Remove-Item protoc.zip
           "$env:USERPROFILE\protoc\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
 
       - name: Install CUDA toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
