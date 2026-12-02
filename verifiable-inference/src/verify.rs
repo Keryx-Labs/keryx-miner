@@ -150,8 +150,10 @@ pub fn input_layout(role: u8, n_ubatch: u32, wtype: u32) -> u8 {
 pub(crate) fn layout_for(n_ubatch: u32, wtype: u32) -> u8 {
     if n_ubatch <= MMVQ_MAX_BATCH {
         q8::MMVQ
-    } else if matches!(wtype, 2 | 3 | 7 | quant::Q4_K | quant::Q5_K) {
+    } else if matches!(wtype, 2 | 3 | 7 | 19 | quant::Q4_K | quant::Q5_K) {
         q8::MMQ_DS4
+    } else if wtype == quant::Q2_K {
+        q8::MMQ_D2S6
     } else {
         q8::MMQ_D4
     }
@@ -177,6 +179,15 @@ fn glu(op: u8, g: f64) -> Option<(f64, f64)> {
     }
 }
 
+/// SITU halves and their derivatives: `(f(g), f'(g), U(u), U'(u))`, the output being `f(g) U(u)`.
+pub fn situ(g: f64, u: f64) -> (f64, f64, f64, f64) {
+    let (b, lb) = (manifest::SITU_BETA, manifest::SITU_LINEAR_BETA);
+    let s = 1.0 / (1.0 + libm::exp(-g));
+    let tg = libm::tanh(g / b);
+    let tu = libm::tanh(u / lb);
+    (b * tg * s, (1.0 - tg * tg) * s + b * tg * s * (1.0 - s), lb * tu, 1.0 - tu * tu)
+}
+
 /// Verify point `i` of an opening.
 pub fn verify_point(tier: &TierCtx, resp: &ResponseCtx, seed: &Hash, i: u32, p: &Point) -> Result<Report, Fail> {
     verify_point_at(tier, resp, seed, i, p, &PosShape::stage1(tier.n_products), None).map(|(r, _)| r)
@@ -190,6 +201,37 @@ pub(crate) fn verify_point_at(
     p: &Point,
     shape: &PosShape,
     ids: Option<&ExpertIds>,
+) -> Result<(Report, Opened), Fail> {
+    verify_point_rows(tier, resp, seed, i, p, shape, ids, true)
+}
+
+/// Verify the input of point `i` (its draw, input leaf, output leaf and expert id) without its
+/// weight rows; the report carries the committed output as its recomputation.
+pub(crate) fn verify_point_input(
+    tier: &TierCtx,
+    resp: &ResponseCtx,
+    seed: &Hash,
+    i: u32,
+    p: &Point,
+    shape: &PosShape,
+    ids: Option<&ExpertIds>,
+) -> Result<(Report, Opened), Fail> {
+    if !p.rows.is_empty() || p.bias.is_some() {
+        return Err(Fail::Shape);
+    }
+    verify_point_rows(tier, resp, seed, i, p, shape, ids, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_point_rows(
+    tier: &TierCtx,
+    resp: &ResponseCtx,
+    seed: &Hash,
+    i: u32,
+    p: &Point,
+    shape: &PosShape,
+    ids: Option<&ExpertIds>,
+    rows: bool,
 ) -> Result<(Report, Opened), Fail> {
     let n_traced = resp.n_pos as u64;
     if n_traced == 0 || resp.n_prompt == 0 || resp.n_prompt > resp.n_pos {
@@ -310,6 +352,10 @@ pub(crate) fn verify_point_at(
     if !q8::sums_consistent(x, layout, k) {
         return Err(Fail::Mismatch);
     }
+    let opened = Opened { pos_root, input: g_entry.clone(), layout, slot, expert: exp };
+    if !rows {
+        return Ok((Report { t, rank, row, y, y_hat: y, tol: 0.0 }, opened));
+    }
     let dot_row = |entry: &Entry, r: &ChunkRange, rr: u64| -> Result<Recomputed, Fail> {
         let bytes = open_expert_row(tier, entry, r, exp, rr)?;
         dot::canonical_dot(entry.wtype, &bytes, k, x, layout).ok_or(Fail::Unsupported)
@@ -342,13 +388,60 @@ pub(crate) fn verify_point_at(
         } else {
             (dot_row(&g_entry, &p.rows[0], row)?, dot_row(up.as_ref().unwrap(), &p.rows[1], row)?)
         };
-        let (f, df) = glu(g_entry.glu_op, rg.y_hat).ok_or(Fail::Unsupported)?;
-        let h = f * ru.y_hat;
-        let eps_glu = if g_entry.glu_op == manifest::GLU_GEGLU { EPS_GEGLU } else { EPS };
-        (h, EPS * ((df * ru.y_hat).abs() * rg.scale + f.abs() * ru.scale) + eps_glu * (rg.y_hat * ru.y_hat).abs())
+        if g_entry.glu_op == manifest::GLU_SITU {
+            let (f, df, u, du) = situ(rg.y_hat, ru.y_hat);
+            let h = f * u;
+            (h, EPS * ((df * u).abs() * rg.scale + (f * du).abs() * ru.scale) + EPS_GEGLU * h.abs())
+        } else if g_entry.glu_op == manifest::GLU_SWIGLU_CLAMP {
+            let l = manifest::SWIGLU_CLAMP_LIMIT;
+            let (g, u) = (rg.y_hat.min(l), ru.y_hat.clamp(-l, l));
+            let (f, df) = glu(manifest::GLU_SWIGLU, g).ok_or(Fail::Unsupported)?;
+            let h = f * u;
+            (h, EPS * ((df * u).abs() * rg.scale + f.abs() * ru.scale) + EPS * h.abs())
+        } else if let Some(l) = manifest::swiglu_limit(g_entry.glu_op) {
+            let (s, ds) = glu(manifest::GLU_SWIGLU, rg.y_hat).ok_or(Fail::Unsupported)?;
+            let (f, df) = (s.min(l), ds);
+            let u = ru.y_hat.clamp(-l, l);
+            let h = f * u;
+            (h, EPS * ((df * u).abs() * rg.scale + f.abs() * ru.scale) + EPS * h.abs())
+        } else {
+            let (f, df) = glu(g_entry.glu_op, rg.y_hat).ok_or(Fail::Unsupported)?;
+            let h = f * ru.y_hat;
+            let eps_glu = if g_entry.glu_op == manifest::GLU_GEGLU { EPS_GEGLU } else { EPS };
+            (h, EPS * ((df * ru.y_hat).abs() * rg.scale + f.abs() * ru.scale) + eps_glu * (rg.y_hat * ru.y_hat).abs())
+        }
     };
     if !(y.is_finite() && y_hat.is_finite() && tol.is_finite()) || !(y - y_hat).abs().partial_cmp(&tol).is_some_and(std::cmp::Ordering::is_le) {
         return Err(Fail::Mismatch);
     }
-    Ok((Report { t, rank, row, y, y_hat, tol }, Opened { pos_root, input: g_entry, layout, slot, expert: exp }))
+    Ok((Report { t, rank, row, y, y_hat, tol }, opened))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn situ_matches_its_definition_and_derivatives() {
+        let f = |g: f64| 4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp());
+        let u = |x: f64| 25.0 * (x / 25.0).tanh();
+        for &(g, x) in &[(-6.0, -40.0), (-0.3, 0.2), (0.0, 0.0), (1.7, 3.0), (9.0, 80.0)] {
+            let (fg, dfg, ux, dux) = situ(g, x);
+            assert!((fg - f(g)).abs() < 1e-12 && (ux - u(x)).abs() < 1e-12);
+            let h = 1e-6;
+            assert!((dfg - (f(g + h) - f(g - h)) / (2.0 * h)).abs() < 1e-6, "{g}");
+            assert!((dux - (u(x + h) - u(x - h)) / (2.0 * h)).abs() < 1e-6, "{x}");
+        }
+    }
+
+    #[test]
+    fn batched_inputs_take_the_q8_1_layout_of_their_weight_type() {
+        let b = MMVQ_MAX_BATCH + 1;
+        assert_eq!(layout_for(1, quant::Q2_K), q8::MMVQ);
+        assert_eq!(layout_for(b, quant::Q2_K), q8::MMQ_D2S6);
+        assert_eq!(layout_for(b, 19), q8::MMQ_DS4);
+        assert_eq!(layout_for(b, quant::Q4_K), q8::MMQ_DS4);
+        assert_eq!(layout_for(b, quant::Q8_0), q8::MMQ_D4);
+        assert_eq!(layout_for(b, quant::IQ2_XXS), q8::MMQ_D4);
+    }
 }

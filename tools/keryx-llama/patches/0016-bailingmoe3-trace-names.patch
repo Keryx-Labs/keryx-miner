@@ -1,0 +1,12 @@
+diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
+index 112ad9276..a65b0156f 100644
+--- a/src/models/bailingmoe3.cpp
++++ b/src/models/bailingmoe3.cpp
+@@ -333,6 +333,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+         }
+ 
+         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++        cb(ffn_inp, "ffn_inp", il);
+         cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+ 
+         if ((uint32_t) il < hparams.n_layer_dense_lead) {

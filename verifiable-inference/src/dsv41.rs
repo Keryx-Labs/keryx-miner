@@ -1,0 +1,907 @@
+//! Compressed attention rows of DeepSeek-V4.1: a block of `ratio` consecutive tokens pooled into
+//! one key/value row, read by the attention of the layers that share it.
+
+use crate::attn::{Yarn, rms_norm, rope_norm_yarn};
+use crate::chain::{ChainCtx, f32_weights, f32s, seq_layout};
+use crate::manifest::{self, Chain};
+use crate::merkle::{Hash, b3_fold, b3_verify};
+use crate::opening::{CompAttnOpening, CompOpeningPoint, CompSelOpening, LeafBytes};
+use crate::verify::{Fail, ResponseCtx, TierCtx, open_bytes, open_entry};
+
+/// Draw index of the compressed row point.
+pub const COMP_POINT: u32 = crate::dsa::SEL_POINT + 1;
+
+/// Pooled latent of a block: per value, the members' outputs weighted by the softmax of their
+/// gate outputs (no gate: one member), then RMS-normed and scaled by `norm`.
+pub fn comp_latent(kvs: &[&[f32]], gates: Option<&[&[f32]]>, norm: &[f32], eps: f64) -> Option<Vec<f64>> {
+    let d = norm.len();
+    if kvs.is_empty() || kvs.iter().any(|k| k.len() != d) {
+        return None;
+    }
+    let mut out = vec![0f64; d];
+    match gates {
+        None if kvs.len() == 1 => out.iter_mut().zip(kvs[0]).for_each(|(o, &v)| *o = v as f64),
+        Some(g) if g.len() == kvs.len() && g.iter().all(|r| r.len() == d) => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let m = g.iter().map(|r| r[i] as f64).fold(f64::NEG_INFINITY, f64::max);
+                let e: Vec<f64> = g.iter().map(|r| libm::exp(r[i] as f64 - m)).collect();
+                let z: f64 = e.iter().sum();
+                *o = kvs.iter().zip(&e).map(|(k, w)| k[i] as f64 * w).sum::<f64>() / z;
+            }
+        }
+        _ => return None,
+    }
+    rms_norm(&mut out, Some(norm), eps);
+    out.iter().all(|x| x.is_finite()).then_some(out)
+}
+
+/// Rotary part of a compressed row: the last `n_rot` values of `x` rotated at `pos`.
+pub fn rope_tail(x: &mut [f64], pos: u64, n_rot: usize, base: f64, yarn: &Yarn) {
+    let off = x.len() - n_rot;
+    rope_norm_yarn(x, off, pos, n_rot, base, yarn, false);
+}
+
+/// Values of `x` as a Q8_1 input holds them: blocks of 32 scaled by half the largest magnitude
+/// over 127, the scale stored in half precision.
+pub fn q8_1_values(x: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len());
+    for b in x.chunks(32) {
+        let amax = b.iter().fold(0f32, |m, &v| m.max((v as f32).abs()));
+        let d = amax / 127.0;
+        let dh = crate::f16::round(d) as f64;
+        out.extend(b.iter().map(|&v| if amax == 0.0 { 0.0 } else { libm::roundf(v as f32 / d) as f64 * dh }));
+    }
+    out
+}
+
+/// The row a compressed cache stores for a block starting at `pos`: the rotated latent, then
+/// the indexer key `rope(rms_norm(W · q8_1(latent)) · k_norm)` when `ik` is given (rows of
+/// `w_type` of `latent.len()` values, one per key value).
+#[allow(clippy::too_many_arguments)]
+pub fn comp_row(latent: &[f64], ik: Option<(&[u8], u32, &[f32])>, pos: u64, n_rot: usize, base: f64, yarn: &Yarn, eps: f64) -> Option<Vec<f64>> {
+    let d = latent.len();
+    let mut row = latent.to_vec();
+    rope_tail(&mut row, pos, n_rot, base, yarn);
+    if let Some((w, w_type, k_norm)) = ik {
+        let m = k_norm.len();
+        let rb = w.len().checked_div(m).filter(|&r| r > 0 && r * m == w.len())?;
+        let x = q8_1_values(latent);
+        let mut key = (0..m)
+            .map(|r| crate::quant::dequant_row(w_type, &w[r * rb..(r + 1) * rb], d).map(|wr| wr.iter().zip(&x).map(|(&a, &b)| a as f64 * b).sum::<f64>()))
+            .collect::<Option<Vec<f64>>>()?;
+        rms_norm(&mut key, Some(k_norm), eps);
+        rope_tail(&mut key, pos, n_rot, base, yarn);
+        row.extend(key);
+    }
+    row.iter().all(|v| v.is_finite()).then_some(row)
+}
+
+/// Whether the stored row `bytes` (`row_type`) holds `want` at the block starting at `pos`: one
+/// quantization step per value, plus the drift of single-precision angles and sums.
+pub fn row_matches(bytes: &[u8], row_type: u32, want: &[f64], pos: u64) -> bool {
+    let Some(got) = crate::quant::dequant_row(row_type, bytes, want.len()) else { return false };
+    let rel = 2e-5 + 4e-8 * pos as f64;
+    got.chunks(32).zip(want.chunks(32)).all(|(g, w)| {
+        let amax = w.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let step = if row_type == crate::quant::Q8_0 { amax / 127.0 * 1.01 } else { amax * 2e-3 };
+        g.iter().zip(w).all(|(&a, &b)| (a as f64 - b).abs() <= step + rel * amax + 1e-30)
+    })
+}
+
+/// The partial of a head's sink: a logit `s` (on the scale of the scaled scores) with no value.
+pub fn sink_partial(d: usize, s: f64) -> crate::attn::Partial {
+    crate::attn::Partial { o: vec![0.0; d], m: s, l: 1.0 }
+}
+
+/// `p` with the sink `s` of its head in the softmax denominator.
+pub fn with_sink(p: &crate::attn::Partial, s: f64) -> Option<crate::attn::Partial> {
+    crate::attn_blocks::combine(&[p.clone(), sink_partial(p.o.len(), s)])
+}
+
+/// A head output with the rotary part of its last `n_rot` values undone at the query position.
+pub fn derope(o: &mut [f64], pos: u64, n_rot: usize, base: f64, yarn: &Yarn) {
+    let off = o.len() - n_rot;
+    rope_norm_yarn(o, off, pos, n_rot, base, yarn, true);
+}
+
+/// Bytes a selected compressed row costs a leaf phase: the row and the proof of its span.
+pub const COMP_ROW_COST: usize = 2560;
+
+/// Drawn attention point of a compressed attention layer.
+struct CompSite {
+    a: manifest::AttnLinks,
+    c: manifest::CompLinks,
+    t: u64,
+    qh: u64,
+    w0: u64,
+    n_w: u64,
+    sel: Vec<u64>,
+    tree: crate::attn_blocks::BlockTree,
+    d: [u64; 4],
+}
+
+impl CompSite {
+    /// Rotary base and scaling of the layer.
+    fn rope(&self) -> (f64, Yarn) {
+        if self.c.ratio > 0 { (f32::from_bits(self.c.rope_base) as f64, self.c.yarn()) } else { (f32::from_bits(self.a.rope_base) as f64, Yarn::NONE) }
+    }
+}
+
+fn comp_site(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op: &CompAttnOpening) -> Result<CompSite, Fail> {
+    let (nl, n_pos, n_attn) = (ctx.n_layers as u64, resp.n_pos as u64, ctx.n_attn as u64);
+    if n_pos == 0 || nl == 0 || n_attn == 0 || ctx.seq_heads == 0 {
+        return Err(Fail::Unsupported);
+    }
+    if crate::seq::trace_root(&op.pos_root, &op.seq_root) != resp.trace_root {
+        return Err(Fail::Trace);
+    }
+    let d = crate::draw::point(seed, crate::chain::ATTN_POINT);
+    let layer = (op.layer.index as u64).checked_sub(ctx.layer_base as u64).filter(|&l| l < nl).ok_or(Fail::Manifest)?;
+    let (a, c) = match open_entry(tier, &op.layer, ctx.layer_base as u64 + layer)?.chain {
+        Chain::Layer(ll) if ll.layer as u64 == layer => (ll.attn.ok_or(Fail::Manifest)?, ll.comp.ok_or(Fail::Manifest)?),
+        _ => return Err(Fail::Manifest),
+    };
+    if a.slot as u64 != d[1] % n_attn {
+        return Err(Fail::Manifest);
+    }
+    let hd = a.head_dim as u64;
+    if a.n_head == 0 || a.n_head_kv != 1 || a.v != manifest::NONE || a.mla_rank != 0 || hd == 0 || !hd.is_multiple_of(32) || a.swa_window == 0 || a.n_rot as u64 > hd {
+        return Err(Fail::Manifest);
+    }
+    let t = crate::chain::resid_position(ctx, resp, layer, d[0])?;
+    let qh = d[2] % a.n_head as u64;
+    let w0 = (t + 1).saturating_sub(a.swa_window as u64);
+    let n_w = t + 1 - w0;
+    let sel = match (c.ratio, &op.sel) {
+        (0, None) => Vec::new(),
+        (0, Some(_)) | (_, None) => return Err(Fail::Shape),
+        (ratio, Some(s)) => {
+            let shape = crate::chain::shape_any(tier, ctx);
+            let leaf = crate::chain::sel_leaf(tier.n_products, nl, crate::chain::n_router(ctx), c.sel as u64);
+            let root = b3_fold(shape.n_leaves, leaf, blake3::hash(&s.bytes).as_bytes(), &s.leaf_path).ok_or(Fail::Trace)?;
+            if c.sel >= ctx.n_sel || !b3_verify(&op.pos_root, n_pos, t, &root, &s.pos_path) {
+                return Err(Fail::Trace);
+            }
+            let n_top = c.n_top as usize;
+            if n_top == 0 || s.bytes.len() != 4 + 4 * n_top {
+                return Err(Fail::Mismatch);
+            }
+            let slots: Vec<u32> = s.bytes[4..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let n_vis = (t + 1) / ratio as u64;
+            let m = (n_vis as usize).min(n_top);
+            let ids: Vec<u64> = slots[..m].iter().map(|&x| x as u64).collect();
+            if slots[m..].iter().any(|&x| x != u32::MAX) || ids.windows(2).any(|w| w[0] >= w[1]) || ids.last().is_some_and(|&x| x >= n_vis) {
+                return Err(Fail::Mismatch);
+            }
+            ids
+        }
+    };
+    let (cl, b) = crate::attn_blocks::block_params_out(COMP_ROW_COST, crate::attn_blocks::partial_len(hd as usize), a.n_head as usize * hd as usize).ok_or(Fail::Manifest)?;
+    let tree = crate::attn_blocks::BlockTree::new(0, n_w + sel.len() as u64, cl, b).ok_or(Fail::Manifest)?;
+    Ok(CompSite { a, c, t, qh, w0, n_w, sel, tree, d })
+}
+
+/// Verify phase `path.len()` of the attention point of a compressed attention layer; `path`
+/// holds the child drawn after each earlier phase and `parent_root` the partials root the
+/// previous phase committed.
+pub fn verify_comp_attn_phase(
+    tier: &TierCtx,
+    ctx: &ChainCtx,
+    resp: &ResponseCtx,
+    seed: &Hash,
+    path: &[u64],
+    parent_root: Option<&Hash>,
+    op: &CompAttnOpening,
+) -> Result<crate::chain::AttnStep, Fail> {
+    use crate::attn_blocks::{check_leaf, check_node, child_weights, decode_partials, open_partial, partials_root};
+    let s = comp_site(tier, ctx, resp, seed, op)?;
+    let (a, c) = (&s.a, &s.c);
+    let (hd, n_pos) = (a.head_dim as usize, resp.n_pos as u64);
+    let depth = s.tree.depth() as usize;
+    if op.path != path || path.len() > depth {
+        return Err(Fail::Shape);
+    }
+    let parent = match (path.split_last(), parent_root) {
+        (None, None) if op.parent.is_empty() && op.parent_path.is_empty() => None,
+        (Some((&i, up)), Some(root)) => {
+            let n = s.tree.children(up).ok_or(Fail::Shape)?.len() as u64;
+            Some(open_partial(root, n, i, &op.parent, &op.parent_path, hd).ok_or(Fail::Trace)?)
+        }
+        _ => return Err(Fail::Shape),
+    };
+    let (root_phase, last) = (path.is_empty(), path.len() == depth);
+    let mut keep = CompAttnOpening {
+        response_txid: op.response_txid,
+        pos_root: op.pos_root,
+        seq_root: op.seq_root,
+        layer: op.layer.clone(),
+        sel: op.sel.clone(),
+        path: op.path.clone(),
+        parent: op.parent.clone(),
+        parent_path: op.parent_path.clone(),
+        ..Default::default()
+    };
+    if root_phase || last {
+        (keep.q_entry, keep.q, keep.pos_path) = (op.q_entry.clone(), op.q.clone(), op.pos_path.clone());
+    }
+    if root_phase {
+        (keep.o_entry, keep.out, keep.sinks, keep.lse) = (op.o_entry.clone(), op.out.clone(), op.sinks.clone(), op.lse.clone());
+    }
+    if last {
+        (keep.window, keep.comp, keep.anchor_pos_path, keep.anchor_k, keep.norms) =
+            (op.window.clone(), op.comp.clone(), op.anchor_pos_path.clone(), op.anchor_k.clone(), op.norms.clone());
+    } else {
+        keep.partials = op.partials.clone();
+    }
+    if *op != keep {
+        return Err(Fail::Shape);
+    }
+    let shape = crate::chain::shape_any(tier, ctx);
+    let (base, yarn) = s.rope();
+    let n_rot = a.n_rot as usize;
+    let layout = crate::chain::seq_layout(ctx);
+    // the root: children with the head's sink, de-rotated, against the output product's input
+    let root_ok = |parts: &[crate::attn::Partial]| -> Result<bool, Fail> {
+        let oe = open_entry(tier, &op.o_entry, a.out as u64)?;
+        let gs = (oe.k as usize).checked_div(hd).filter(|&g| g > 0 && g * hd == oe.k as usize).ok_or(Fail::Manifest)?;
+        if oe.role != manifest::ROLE_HEADS || oe.n_exp as usize * gs != a.n_head as usize {
+            return Err(Fail::Manifest);
+        }
+        let lay = crate::verify::layout_for(crate::verify::expected_ubatch(s.t, resp.n_prompt), oe.wtype);
+        let root_t = b3_fold(shape.n_leaves, 2 * a.out as u64, blake3::hash(&op.out.bytes).as_bytes(), &op.out.leaf_path).ok_or(Fail::Trace)?;
+        if !b3_verify(&op.pos_root, n_pos, s.t, &root_t, &op.pos_path) {
+            return Err(Fail::Trace);
+        }
+        let x_one = crate::verify::x_len(oe.k, lay) as usize;
+        if op.out.bytes.len() != oe.n_exp as usize * x_one {
+            return Err(Fail::Shape);
+        }
+        let g = s.qh as usize / gs;
+        let xg = &op.out.bytes[g * x_one..(g + 1) * x_one];
+        let sink = f32_weights(tier, &op.sinks, c.sinks, a.n_head as u64, s.qh, 1)?[0] as f64;
+        let nh = a.n_head as u64;
+        let leaf = layout.lse(a.slot as u64, 0).ok_or(Fail::Shape)?;
+        let lo = (s.t * nh + s.qh) * 4;
+        let mb = crate::seq::open_span(&op.seq_root, &layout, leaf, n_pos * nh * 4, lo, lo + 4, &op.lse).ok_or(Fail::Trace)?;
+        let mass = f32::from_le_bytes(mb.try_into().map_err(|_| Fail::Shape)?) as f64;
+        let mut all = parts.to_vec();
+        all.push(sink_partial(hd, sink));
+        let Some(comb) = crate::attn_blocks::combine(&all) else { return Ok(false) };
+        if !mass.is_finite() || (crate::attn_blocks::lse(&comb) - mass).abs() > crate::attn_blocks::root_lse_tol(comb.m) {
+            return Ok(false);
+        }
+        let mut o = comb.o;
+        derope(&mut o, s.t, n_rot, base, &yarn);
+        Ok(crate::attn_blocks::root_within(xg, lay, oe.k as usize, (s.qh as usize % gs) * hd / 32, &o))
+    };
+    let children = if last {
+        None
+    } else {
+        let n = s.tree.children(path).ok_or(Fail::Shape)?.len();
+        Some(decode_partials(&op.partials, hd).filter(|p| p.len() == n).ok_or(Fail::Shape)?)
+    };
+    match (&parent, &children) {
+        (Some(p), Some(ch)) => check_node(p, ch).then_some(()).ok_or(Fail::Mismatch)?,
+        (None, Some(ch)) => root_ok(ch)?.then_some(()).ok_or(Fail::Mismatch)?,
+        _ => {
+            // a leaf: the query, the keys of the node, an anchor of its window rows
+            let qe = open_entry(tier, &op.q_entry, a.q as u64)?;
+            if qe.m != a.n_head as u64 * hd as u64 {
+                return Err(Fail::Manifest);
+            }
+            let q_leaf = 2 * a.q as u64 + 1;
+            let root_t = crate::chain::anchor_root(&op.pos_root, n_pos, s.t, &shape, q_leaf, &op.q, 4 * qe.m, &op.pos_path)?;
+            let mut q: Vec<f64> = crate::chain::head_from_chunks(&root_t, &shape, q_leaf, &op.q, 4 * qe.m, s.qh as usize * hd, hd)?.iter().map(|&x| x as f64).collect();
+            rope_tail(&mut q, s.t, n_rot, base, &yarn);
+            let (v0, v1) = s.tree.node(path).ok_or(Fail::Shape)?;
+            let rb = (hd / 32 * 34) as u64;
+            let (ws, we) = (v0.min(s.n_w), v1.min(s.n_w));
+            let mut keys: Vec<Vec<f32>> = Vec::new();
+            if ws < we {
+                let leaf = layout.kcache(a.slot as u64, 0).ok_or(Fail::Shape)?;
+                let bytes = crate::seq::open_span(&op.seq_root, &layout, leaf, n_pos * rb, (s.w0 + ws) * rb, (s.w0 + we) * rb, &op.window).ok_or(Fail::Trace)?;
+                let rows: Vec<&[u8]> = bytes.chunks_exact(rb as usize).collect();
+                for r in &rows {
+                    keys.push(crate::quant::dequant_row(crate::quant::Q8_0, r, hd).ok_or(Fail::Shape)?);
+                }
+                let ps = s.w0 + ws + s.d[3] % (we - ws);
+                let k_leaf = 2 * a.k as u64 + 1;
+                let ar = crate::chain::anchor_root(&op.pos_root, n_pos, ps, &shape, k_leaf, &op.anchor_k, 4 * hd as u64, &op.anchor_pos_path)?;
+                let y = crate::chain::head_from_chunks(&ar, &shape, k_leaf, &op.anchor_k, 4 * hd as u64, 0, hd)?;
+                let [nw] = <[_; 1]>::try_from(op.norms.clone()).map_err(|_| Fail::Shape)?;
+                let norm = f32_weights(tier, &nw, a.k_norm, hd as u64, 0, hd as u64)?;
+                let mut want: Vec<f64> = y.iter().map(|&x| x as f64).collect();
+                rms_norm(&mut want, Some(&norm), f32::from_bits(c.eps) as f64);
+                rope_tail(&mut want, ps, n_rot, base, &yarn);
+                if !row_matches(rows[(ps - s.w0 - ws) as usize], crate::quant::Q8_0, &want, ps) {
+                    return Err(Fail::Mismatch);
+                }
+            } else if op.window != crate::seq::SeqSpan::default() || !op.anchor_k.is_empty() || !op.norms.is_empty() {
+                return Err(Fail::Shape);
+            }
+            let (cs, ce) = (v0.max(s.n_w) - s.n_w, v1.max(s.n_w) - s.n_w);
+            let ids = &s.sel[cs as usize..ce as usize];
+            if op.comp.len() != ids.len() {
+                return Err(Fail::Shape);
+            }
+            if !ids.is_empty() {
+                let crb = (c.row_len as u64 / 32) * 34;
+                let n_rows = n_pos / c.ratio as u64;
+                let leaf = layout.comp(c.slot as u64).ok_or(Fail::Shape)?;
+                for (&id, span) in ids.iter().zip(&op.comp) {
+                    let b = crate::seq::open_span(&op.seq_root, &layout, leaf, n_rows * crb, id * crb, id * crb + rb, span).ok_or(Fail::Trace)?;
+                    keys.push(crate::quant::dequant_row(crate::quant::Q8_0, b, hd).ok_or(Fail::Shape)?);
+                }
+            }
+            let scale = f32::from_bits(a.kq_scale) as f64;
+            let ok = match parent {
+                Some(p) => check_leaf(&q, scale, &keys, &keys, &p),
+                None => crate::attn::ARITHS.iter().any(|&ar| crate::attn::partial(ar, &q, scale, &keys, &keys).is_some_and(|p| root_ok(&[p]).unwrap_or(false))),
+            };
+            if !ok {
+                return Err(Fail::Mismatch);
+            }
+        }
+    }
+    Ok(match children {
+        None => crate::chain::AttnStep::Done,
+        Some(ch) => crate::chain::AttnStep::Next { root: partials_root(&op.partials, hd).ok_or(Fail::Shape)?, n: ch.len() as u64, weights: child_weights(&ch).ok_or(Fail::Shape)? },
+    })
+}
+
+/// Threshold and kept ids of a selection leaf of `n_slots` slots over `n_vis` candidates: the
+/// first `min(n_vis, n_slots)` slots strictly increasing below `n_vis`, the rest `u32::MAX`.
+pub fn parse_kept(b: &[u8], n_slots: usize, n_vis: u64) -> Option<(f64, Vec<u64>)> {
+    if n_slots == 0 || b.len() != 4 + 4 * n_slots {
+        return None;
+    }
+    let thr = f32::from_le_bytes(b[..4].try_into().unwrap()) as f64;
+    let slots: Vec<u32> = b[4..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let m = (n_vis as usize).min(n_slots);
+    let ids: Vec<u64> = slots[..m].iter().map(|&x| x as u64).collect();
+    let ok = thr.is_finite() && slots[m..].iter().all(|&x| x == u32::MAX) && ids.windows(2).all(|w| w[0] < w[1]) && ids.last().is_none_or(|&x| x < n_vis);
+    ok.then_some((thr, ids))
+}
+
+/// Indexer score of a compressed row's key `k` for the rotated query heads `q` (`w.len()` heads
+/// end to end) and prescaled head weights `w`, and its magnitude.
+pub fn index_score(q: &[f64], w: &[f64], k: &[f32]) -> (f64, f64) {
+    let d = k.len();
+    let (mut s, mut mag) = (0f64, 0f64);
+    for (h, &wh) in w.iter().enumerate() {
+        let dot: f64 = q[h * d..(h + 1) * d].iter().zip(k).map(|(&a, &b)| a * b as f64).sum();
+        s += wh * dot.max(0.0);
+        mag += wh.abs() * q[h * d..(h + 1) * d].iter().zip(k).map(|(&a, &b)| (a * b as f64).abs()).sum::<f64>();
+    }
+    (s, mag)
+}
+
+/// Verify the selection point of a compressed attention tier under `seed`: a layer's kept rows
+/// are a top-k of its indexer scores (within its candidate blocks), or a layer's candidate blocks
+/// are a top-k of their best row score with the newest block pinned; checked on drawn rows or
+/// blocks on both sides of the committed threshold.
+pub fn verify_comp_sel_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op: &CompSelOpening) -> Result<(), Fail> {
+    use crate::dsa::{SEL_DRAWS, SEL_POINT, drawn_pools};
+    let (nl, n_pos) = (ctx.n_layers as u64, resp.n_pos as u64);
+    if ctx.n_sel == 0 || ctx.n_comp == 0 || nl == 0 || n_pos == 0 {
+        return Err(Fail::Unsupported);
+    }
+    if crate::seq::trace_root(&op.pos_root, &op.seq_root) != resp.trace_root {
+        return Err(Fail::Trace);
+    }
+    let d = crate::draw::point(seed, SEL_POINT);
+    let s = d[1] % ctx.n_sel as u64;
+    let layer = (op.layer.index as u64).checked_sub(ctx.layer_base as u64).filter(|&l| l < nl).ok_or(Fail::Manifest)?;
+    let c = match open_entry(tier, &op.layer, ctx.layer_base as u64 + layer)?.chain {
+        Chain::Layer(ll) if ll.layer as u64 == layer => ll.comp.ok_or(Fail::Manifest)?,
+        _ => return Err(Fail::Manifest),
+    };
+    let ratio = c.ratio as u64;
+    let picks = c.pick == 1 && c.cand as u64 == s;
+    let keeps = c.sel as u64 == s && c.topk_src as u64 == layer;
+    if ratio == 0 || c.iq == manifest::NONE || picks == keeps {
+        return Err(Fail::Manifest);
+    }
+    let (bs, cand_n, n_top) = (c.cand_bs as u64, c.cand_n as u64, c.n_top as u64);
+    if picks && (bs == 0 || cand_n == 0) {
+        return Err(Fail::Manifest);
+    }
+    let first = if picks { (cand_n * bs + 1) * ratio - 1 } else { (n_top + 1) * ratio - 1 };
+    if first >= n_pos {
+        return Ok(());
+    }
+    let t = first + d[0] % (n_pos - first);
+    let n_vis = (t + 1) / ratio;
+    let [eq, ew] = <[_; 2]>::try_from(op.entries.clone()).map_err(|_| Fail::Shape)?;
+    let (iqe, iwe) = (open_entry(tier, &eq, c.iq as u64)?, open_entry(tier, &ew, c.iw as u64)?);
+    let n_ih = iwe.m;
+    let dk = iqe.m.checked_div(n_ih).filter(|&x| x > 0 && x * n_ih == iqe.m).ok_or(Fail::Manifest)?;
+    let lat = (c.row_len as u64).checked_sub(dk).filter(|&l| l.is_multiple_of(32) && dk.is_multiple_of(32) && c.n_rot as u64 <= dk).ok_or(Fail::Manifest)?;
+    if iqe.role != manifest::ROLE_PRODUCT || iwe.role != manifest::ROLE_PRODUCT {
+        return Err(Fail::Manifest);
+    }
+    let shape = crate::chain::shape_any(tier, ctx);
+    let sel_leaf = |i: u32| crate::chain::sel_leaf(tier.n_products, nl, crate::chain::n_router(ctx), i as u64);
+    let root_t = leaf_root(shape.n_leaves, sel_leaf(s as u32), &op.sel)?;
+    if leaf_root(shape.n_leaves, 2 * c.iq as u64 + 1, &op.iq)? != root_t || leaf_root(shape.n_leaves, 2 * c.iw as u64 + 1, &op.iw)? != root_t || !b3_verify(&op.pos_root, n_pos, t, &root_t, &op.pos_path) {
+        return Err(Fail::Trace);
+    }
+    if op.iq.bytes.len() as u64 != 4 * iqe.m || op.iw.bytes.len() as u64 != 4 * n_ih {
+        return Err(Fail::Shape);
+    }
+    let (base, yarn) = (f32::from_bits(c.rope_base) as f64, c.yarn());
+    let mut q: Vec<f64> = f32s(&op.iq.bytes).iter().map(|&x| x as f64).collect();
+    for h in q.chunks_mut(dk as usize) {
+        rope_tail(h, t, c.n_rot as usize, base, &yarn);
+    }
+    let scale = 1.0 / ((dk * n_ih) as f64).sqrt();
+    let w: Vec<f64> = f32s(&op.iw.bytes).iter().map(|&x| x as f64 * scale).collect();
+    let tol = |mag: f64| (1e-5 + 4e-8 * t as f64) * mag + 1e-30;
+    let crb = c.row_len as u64 / 32 * 34;
+    let layout = seq_layout(ctx);
+    let comp_leaf = layout.comp(c.slot as u64).ok_or(Fail::Shape)?;
+    let n_rows = n_pos / ratio;
+    // scores of the rows [j0, j1) from one opened span
+    let scores = |span: &crate::seq::SeqSpan, j0: u64, j1: u64| -> Result<Vec<(f64, f64)>, Fail> {
+        let b = crate::seq::open_span(&op.seq_root, &layout, comp_leaf, n_rows * crb, j0 * crb, j1 * crb, span).ok_or(Fail::Trace)?;
+        b.chunks_exact(crb as usize)
+            .map(|r| crate::quant::dequant_row(crate::quant::Q8_0, r, c.row_len as usize).map(|v| index_score(&q, &w, &v[lat as usize..])).ok_or(Fail::Shape))
+            .collect()
+    };
+    if picks {
+        let nbv = n_vis.div_ceil(bs);
+        let (thr, blocks) = parse_kept(&op.sel.bytes, cand_n as usize, nbv).ok_or(Fail::Mismatch)?;
+        let pinned = (n_vis - 1) / bs;
+        if !blocks.contains(&pinned) || !op.cand.bytes.is_empty() {
+            return Err(if op.cand.bytes.is_empty() { Fail::Mismatch } else { Fail::Shape });
+        }
+        let drawn = drawn_pools(seed, &blocks, nbv);
+        if op.rows.len() != drawn.len() {
+            return Err(Fail::Shape);
+        }
+        for (i, (&b, span)) in drawn.iter().zip(&op.rows).enumerate() {
+            let sc = scores(span, b * bs, ((b + 1) * bs).min(n_vis))?;
+            let (best, mag) = sc.iter().fold((f64::NEG_INFINITY, 0f64), |(m, g), &(x, y)| (m.max(x), g.max(y)));
+            let ok = if i < SEL_DRAWS { b == pinned || best + tol(mag) >= thr } else { best - tol(mag) <= thr };
+            if !ok {
+                return Err(Fail::Mismatch);
+            }
+        }
+        return Ok(());
+    }
+    let (thr, ids) = parse_kept(&op.sel.bytes, n_top as usize, n_vis).ok_or(Fail::Mismatch)?;
+    // the layer picking the candidate blocks keeps its rows over all its scores
+    let eligible: Box<dyn Fn(u64) -> bool> = if c.cand == manifest::NONE || c.pick == 1 {
+        if !op.cand.bytes.is_empty() {
+            return Err(Fail::Shape);
+        }
+        Box::new(|_| true)
+    } else {
+        if leaf_root(shape.n_leaves, sel_leaf(c.cand), &op.cand)? != root_t {
+            return Err(Fail::Trace);
+        }
+        let (_, blocks) = parse_kept(&op.cand.bytes, cand_n as usize, n_vis.div_ceil(bs)).ok_or(Fail::Mismatch)?;
+        Box::new(move |j: u64| blocks.binary_search(&(j / bs)).is_ok())
+    };
+    let drawn = drawn_pools(seed, &ids, n_vis);
+    if op.rows.len() != drawn.len() {
+        return Err(Fail::Shape);
+    }
+    for (i, (&j, span)) in drawn.iter().zip(&op.rows).enumerate() {
+        let (sc, mag) = scores(span, j, j + 1)?[0];
+        let ok = if i < SEL_DRAWS { eligible(j) && sc + tol(mag) >= thr } else { !eligible(j) || sc - tol(mag) <= thr };
+        if !ok {
+            return Err(Fail::Mismatch);
+        }
+    }
+    Ok(())
+}
+
+fn leaf_root(n_leaves: u64, index: u64, leaf: &LeafBytes) -> Result<Hash, Fail> {
+    b3_fold(n_leaves, index, blake3::hash(&leaf.bytes).as_bytes(), &leaf.leaf_path).ok_or(Fail::Trace)
+}
+
+/// Verify the compressed row point of a response under `seed`: the drawn row of the compressed
+/// cache of the drawn source layer is the pooled latent of its block's members, normed and
+/// rotated, with its indexer key.
+pub fn verify_comp_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op: &CompOpeningPoint) -> Result<(), Fail> {
+    let (nl, n_pos) = (ctx.n_layers as u64, resp.n_pos as u64);
+    if ctx.n_comp == 0 || nl == 0 || n_pos == 0 {
+        return Err(Fail::Unsupported);
+    }
+    if crate::seq::trace_root(&op.pos_root, &op.seq_root) != resp.trace_root {
+        return Err(Fail::Trace);
+    }
+    let d = crate::draw::point(seed, COMP_POINT);
+    let slot = d[1] % ctx.n_comp as u64;
+    let layer = (op.layer.index as u64).checked_sub(ctx.layer_base as u64).filter(|&l| l < nl).ok_or(Fail::Manifest)?;
+    let c = match open_entry(tier, &op.layer, ctx.layer_base as u64 + layer)?.chain {
+        Chain::Layer(ll) if ll.layer as u64 == layer => ll.comp.ok_or(Fail::Manifest)?,
+        _ => return Err(Fail::Manifest),
+    };
+    let ratio = c.ratio as u64;
+    if c.slot as u64 != slot || c.src as u64 != layer || ratio == 0 {
+        return Err(Fail::Manifest);
+    }
+    let n_blocks = n_pos / ratio;
+    if n_blocks == 0 {
+        return Ok(());
+    }
+    let k = d[0] % n_blocks;
+    let gated = c.gate != manifest::NONE;
+    if gated != (ratio > 1) || op.entries.len() != 1 + gated as usize || op.members.len() as u64 != ratio {
+        return Err(Fail::Shape);
+    }
+    let kv = open_entry(tier, &op.entries[0], c.kv as u64)?;
+    let dim = kv.m;
+    if kv.role != manifest::ROLE_PRODUCT || c.n_rot as u64 > dim || !dim.is_multiple_of(32) {
+        return Err(Fail::Manifest);
+    }
+    if gated {
+        let g = open_entry(tier, &op.entries[1], c.gate as u64)?;
+        if g.role != manifest::ROLE_PRODUCT || g.m != dim {
+            return Err(Fail::Manifest);
+        }
+    }
+    let with_key = c.ik != manifest::NONE;
+    if op.weights.len() != 1 + 2 * with_key as usize {
+        return Err(Fail::Shape);
+    }
+    let norm = f32_weights(tier, &op.weights[0], c.norm, dim, 0, dim)?;
+    let key = if with_key {
+        let me = open_entry(tier, &op.weights[1].0, c.ik as u64)?;
+        if me.role != manifest::ROLE_MATRIX || me.k != dim || me.m == 0 || !me.m.is_multiple_of(32) {
+            return Err(Fail::Manifest);
+        }
+        let w = open_bytes(tier, &me, &op.weights[1].1, 0, me.n_bytes)?;
+        let kn = f32_weights(tier, &op.weights[2], c.k_norm, me.m, 0, me.m)?;
+        Some((w, me.wtype, kn))
+    } else {
+        None
+    };
+    let shape = crate::chain::shape_any(tier, ctx);
+    let (mut kvs, mut gates) = (Vec::new(), Vec::new());
+    for (j, m) in op.members.iter().enumerate() {
+        let p = k * ratio + j as u64;
+        let root = leaf_root(shape.n_leaves, 2 * c.kv as u64 + 1, &m.k)?;
+        if !b3_verify(&op.pos_root, n_pos, p, &root, &m.pos_path) {
+            return Err(Fail::Trace);
+        }
+        if gated && leaf_root(shape.n_leaves, 2 * c.gate as u64 + 1, &m.g)? != root {
+            return Err(Fail::Trace);
+        }
+        if m.k.bytes.len() as u64 != 4 * dim || (gated && m.g.bytes.len() as u64 != 4 * dim) || (!gated && !m.g.bytes.is_empty()) {
+            return Err(Fail::Shape);
+        }
+        kvs.push(f32s(&m.k.bytes));
+        if gated {
+            gates.push(f32s(&m.g.bytes));
+        }
+    }
+    let kr: Vec<&[f32]> = kvs.iter().map(|v| &v[..]).collect();
+    let gr: Vec<&[f32]> = gates.iter().map(|v| &v[..]).collect();
+    let eps = f32::from_bits(c.eps) as f64;
+    let latent = comp_latent(&kr, gated.then_some(&gr[..]), &norm, eps).ok_or(Fail::Mismatch)?;
+    let base = f32::from_bits(c.rope_base) as f64;
+    let want = comp_row(&latent, key.as_ref().map(|(w, t, kn)| (&w[..], *t, &kn[..])), k * ratio, c.n_rot as usize, base, &c.yarn(), eps).ok_or(Fail::Mismatch)?;
+    let rb = want.len() as u64 / 32 * 34;
+    let layout = seq_layout(ctx);
+    let leaf = layout.comp(slot).ok_or(Fail::Shape)?;
+    let bytes = crate::seq::open_span(&op.seq_root, &layout, leaf, n_blocks * rb, k * rb, (k + 1) * rb, &op.row).ok_or(Fail::Trace)?;
+    row_matches(bytes, crate::quant::Q8_0, &want, k * ratio).then_some(()).ok_or(Fail::Mismatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32s(b: &[u8]) -> Vec<f32> {
+        b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    /// ggml's pooled, normed and rotated rows of 3 blocks at ratio 2 and ratio 1.
+    #[test]
+    fn compressed_rows_match_ggml() {
+        let f = f32s(include_bytes!("../testdata/dsv41-comp.bin"));
+        let yarn = Yarn { freq_scale: 1.0 / 16.0, ext_factor: 1.0, attn_factor: (1.0f32 / (1.0 + 0.1 * 16f32.ln())) as f64, beta_fast: 32.0, beta_slow: 1.0, n_ctx_orig: 65_536 };
+        let (d, nb) = (512usize, 3usize);
+        let mut o = 0;
+        for ratio in [2usize, 1] {
+            let take = |o: &mut usize, n: usize| {
+                let v = f[*o..*o + n].to_vec();
+                *o += n;
+                v
+            };
+            let (kv, sc, w, want) = (take(&mut o, d * ratio * nb), take(&mut o, d * ratio * nb), take(&mut o, d), take(&mut o, d * nb));
+            for b in 0..nb {
+                let kvs: Vec<&[f32]> = (0..ratio).map(|j| &kv[(b * ratio + j) * d..(b * ratio + j + 1) * d]).collect();
+                let gs: Vec<&[f32]> = (0..ratio).map(|j| &sc[(b * ratio + j) * d..(b * ratio + j + 1) * d]).collect();
+                let gates = (ratio > 1).then_some(&gs[..]);
+                let mut x = comp_latent(&kvs, gates, &w, 1e-20).unwrap();
+                rope_tail(&mut x, ((b + 1000) * ratio) as u64, 64, 160_000.0, &yarn);
+                let dev = x.iter().zip(&want[b * d..(b + 1) * d]).fold(0f64, |m, (a, &e)| m.max((a - e as f64).abs()));
+                assert!(dev < 1e-4, "ratio {ratio} block {b}: {dev}");
+            }
+        }
+        assert_eq!(o, f.len());
+    }
+
+    fn vals(seed: u64, n: usize, a: f32) -> Vec<f32> {
+        (0..n).map(|i| a * (blake3::hash(&[seed.to_le_bytes(), (i as u64).to_le_bytes()].concat()).as_bytes()[0] as f32 / 127.5 - 1.0)).collect()
+    }
+
+    fn q8_0(v: &[f64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for b in v.chunks(32) {
+            let amax = b.iter().fold(0f32, |m, &a| m.max((a as f32).abs()));
+            let d = crate::f16::round(amax / 127.0);
+            out.extend_from_slice(&crate::f16::from_f32(d).to_le_bytes());
+            out.extend(b.iter().map(|&a| (if d == 0.0 { 0.0 } else { libm::roundf(a as f32 / d) }) as i8 as u8));
+        }
+        out
+    }
+
+    struct Block {
+        kvs: Vec<Vec<f32>>,
+        gates: Vec<Vec<f32>>,
+        norm: Vec<f32>,
+        w: Vec<u8>,
+        k_norm: Vec<f32>,
+        yarn: Yarn,
+    }
+
+    fn block() -> Block {
+        let rows: Vec<f64> = vals(9, 128 * 512, 0.05).iter().map(|&x| x as f64).collect();
+        Block {
+            kvs: (0..2).map(|j| vals(10 + j, 512, 2.0)).collect(),
+            gates: (0..2).map(|j| vals(20 + j, 512, 3.0)).collect(),
+            norm: (0..512).map(|i| 0.5 + 0.01 * (i % 37) as f32).collect(),
+            w: rows.chunks(512).flat_map(q8_0).collect(),
+            k_norm: (0..128).map(|i| 0.8 + 0.02 * (i % 11) as f32).collect(),
+            yarn: Yarn { freq_scale: 1.0 / 16.0, ext_factor: 1.0, attn_factor: (1.0f32 / (1.0 + 0.1 * 16f32.ln())) as f64, beta_fast: 32.0, beta_slow: 1.0, n_ctx_orig: 65_536 },
+        }
+    }
+
+    impl Block {
+        fn expect(&self, gates_swapped: bool, pos: u64) -> Vec<f64> {
+            let kvs: Vec<&[f32]> = self.kvs.iter().map(|v| &v[..]).collect();
+            let mut gs: Vec<&[f32]> = self.gates.iter().map(|v| &v[..]).collect();
+            if gates_swapped {
+                gs.reverse();
+            }
+            let latent = comp_latent(&kvs, Some(&gs), &self.norm, 1e-20).unwrap();
+            comp_row(&latent, Some((&self.w, crate::quant::Q8_0, &self.k_norm)), pos, 64, 160_000.0, &self.yarn, 1e-20).unwrap()
+        }
+    }
+
+    #[test]
+    fn an_honest_compressed_row_matches_and_forgeries_do_not() {
+        let b = block();
+        let pos = 2_048;
+        let honest = b.expect(false, pos);
+        assert_eq!(honest.len(), 640);
+        let stored = q8_0(&honest);
+        assert!(row_matches(&stored, crate::quant::Q8_0, &honest, pos));
+        // a stored value one step off still passes: the engine may round the other way
+        let mut flip = stored.clone();
+        flip[2 + 5] = flip[2 + 5].wrapping_add(1);
+        assert!(row_matches(&flip, crate::quant::Q8_0, &honest, pos));
+        let mut far = stored.clone();
+        far[2 + 5] = far[2 + 5].wrapping_add(3);
+        assert!(!row_matches(&far, crate::quant::Q8_0, &honest, pos));
+        assert!(!row_matches(&q8_0(&b.expect(true, pos)), crate::quant::Q8_0, &honest, pos));
+        assert!(!row_matches(&q8_0(&b.expect(false, pos + 2)), crate::quant::Q8_0, &honest, pos));
+        let mut no_key = honest.clone();
+        no_key[512..].iter_mut().for_each(|v| *v = 0.0);
+        assert!(!row_matches(&q8_0(&no_key), crate::quant::Q8_0, &honest, pos));
+    }
+
+    mod point {
+        use super::*;
+
+        use crate::dsv41kit::build;
+
+        fn seeds() -> impl Iterator<Item = Hash> {
+            (0..24u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
+        }
+
+        #[test]
+        fn an_honest_compressed_row_point_passes_and_round_trips() {
+            let kit = build(false);
+            for s in seeds() {
+                let op = kit.open(&s);
+                assert_eq!(CompOpeningPoint::decode(&op.encode()), Some(op.clone()));
+                assert!(op.encode().len() < crate::opening::MAX_BODY_LEN);
+                verify_comp_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op).unwrap_or_else(|e| panic!("{e:?}"));
+            }
+        }
+
+        #[test]
+        fn a_row_of_misweighted_members_is_refused() {
+            let kit = build(true);
+            for s in seeds() {
+                assert_eq!(verify_comp_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &kit.open(&s)), Err(Fail::Mismatch));
+            }
+        }
+
+        #[test]
+        fn members_of_another_block_are_refused() {
+            let kit = build(false);
+            let s = seeds().next().unwrap();
+            let mut op = kit.open(&s);
+            op.members.swap(0, 1);
+            assert_eq!(verify_comp_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op), Err(Fail::Trace));
+            let mut op = kit.open(&s);
+            op.members.pop();
+            assert_eq!(verify_comp_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op), Err(Fail::Shape));
+            let short = ResponseCtx { n_pos: 1, n_prompt: 1, ..kit.resp() };
+            assert_eq!(verify_comp_point(&kit.tier, &kit.ctx, &short, &s, &kit.open(&s)), Ok(()));
+        }
+    }
+
+    /// ggml heads over 9 keys that are also the values, with a sink logit each (one dominating),
+    /// output de-rotated at position 3000.
+    #[test]
+    fn sink_heads_match_ggml() {
+        let f = f32s(include_bytes!("../testdata/dsv41-head.bin"));
+        let (d, h, nk) = (512usize, 4usize, 9usize);
+        let (q, k, sk, want) = (&f[..d * h], &f[d * h..d * h + d * nk], &f[d * h + d * nk..d * h + d * nk + h], &f[d * h + d * nk + h..]);
+        let keys: Vec<Vec<f32>> = k.chunks_exact(d).map(|c| c.to_vec()).collect();
+        let yarn = Yarn { freq_scale: 1.0 / 16.0, ext_factor: 1.0, attn_factor: (1.0f32 / (1.0 + 0.1 * 16f32.ln())) as f64, beta_fast: 32.0, beta_slow: 1.0, n_ctx_orig: 65_536 };
+        for hd in 0..h {
+            let qh: Vec<f64> = q[hd * d..(hd + 1) * d].iter().map(|&x| x as f64).collect();
+            let p = crate::attn::partial(crate::attn::Arith::Exact, &qh, 1.0 / (d as f64).sqrt(), &keys, &keys).unwrap();
+            let mut o = with_sink(&p, sk[hd] as f64).unwrap().o;
+            derope(&mut o, 3000, 64, 160_000.0, &yarn);
+            let dev = o.iter().zip(&want[hd * d..(hd + 1) * d]).fold(0f64, |m, (a, &b)| m.max((a - b as f64).abs()));
+            assert!(dev < 1e-6 + 4e-8 * 3000.0, "head {hd}: {dev}");
+            let without = p.o.iter().zip(&want[hd * d..(hd + 1) * d]).fold(0f64, |m, (a, &b)| m.max((a - b as f64).abs()));
+            assert!(without > 1e-3, "head {hd}: the sink and the de-rotation must matter");
+        }
+    }
+
+    mod comp_attn {
+        use super::*;
+        use crate::attn_blocks::set_test_budget;
+        use crate::chain::ATTN_POINT;
+        use crate::dsv41kit::{build_attn as build, build_attn_grouped as build_grouped, AttnFault as Fault, A_BUDGET as BUDGET, A_N as N, A_NH as NH, A_NTOP as NTOP};
+
+        fn seeds() -> impl Iterator<Item = Hash> {
+            (0..40u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
+        }
+
+        fn draw_t(s: &Hash) -> usize {
+            (crate::draw::point(s, ATTN_POINT)[0] % N as u64) as usize
+        }
+
+        #[test]
+        fn honest_compressed_attention_passes_every_phase() {
+            set_test_budget(BUDGET);
+            let kit = build(Fault::None);
+            let deep = seeds().map(|s| kit.walk(&s).unwrap_or_else(|e| panic!("{e:?}"))).max();
+            assert!(deep >= Some(1), "{deep:?}");
+        }
+
+        #[test]
+        fn honest_compressed_attention_passes_whole() {
+            let kit = build(Fault::None);
+            for s in seeds() {
+                kit.walk(&s).unwrap_or_else(|e| panic!("{e:?}"));
+            }
+        }
+
+        #[test]
+        fn attention_beyond_the_selection_or_without_the_sink_fails_at_the_root() {
+            set_test_budget(BUDGET);
+            for fault in [Fault::Dense, Fault::NoSink] {
+                let kit = build(fault);
+                for s in seeds() {
+                    let t = draw_t(&s);
+                    let dense_differs = (t + 1) / 2 > NTOP;
+                    let r = kit.walk(&s);
+                    if fault == Fault::NoSink || dense_differs {
+                        assert_eq!(r, Err((Vec::new(), Fail::Mismatch)), "t {t}");
+                    } else {
+                        assert!(r.is_ok());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_window_row_of_no_committed_projection_fails_at_its_leaf() {
+            set_test_budget(BUDGET);
+            let kit = build(Fault::ForgedWindow);
+            let fails = seeds().filter(|s| matches!(kit.walk(s), Err((p, Fail::Mismatch)) if !p.is_empty())).count();
+            assert!(fails > 0);
+        }
+
+        #[test]
+        fn grouped_head_outputs_pass_in_their_group_and_fail_in_another() {
+            set_test_budget(BUDGET);
+            let kit = build_grouped(Fault::None, NH, false);
+            for s in seeds() {
+                kit.walk(&s).unwrap_or_else(|e| panic!("{e:?}"));
+            }
+            let swapped = build_grouped(Fault::None, NH, true);
+            for s in seeds() {
+                assert_eq!(swapped.walk(&s), Err((Vec::new(), Fail::Mismatch)));
+            }
+        }
+
+        #[test]
+        fn another_selection_is_refused() {
+            set_test_budget(BUDGET);
+            let kit = build(Fault::None);
+            let s = seeds().find(|s| (draw_t(s) + 1) / 2 > NTOP).unwrap();
+            let mut op = kit.open(&s, &[], None);
+            op.sel.as_mut().unwrap().bytes[4] ^= 1;
+            assert_eq!(verify_comp_attn_phase(&kit.tier, &kit.ctx, &kit.resp(), &s, &[], None, &op).err(), Some(Fail::Trace));
+            op.sel = None;
+            assert_eq!(verify_comp_attn_phase(&kit.tier, &kit.ctx, &kit.resp(), &s, &[], None, &op).err(), Some(Fail::Shape));
+        }
+    }
+
+    mod comp_sel {
+        use super::*;
+        use crate::dsa::SEL_POINT;
+
+        use crate::dsv41kit::{build_sel as build, SelFault as Fault};
+
+        fn seeds() -> impl Iterator<Item = Hash> {
+            (0..96u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
+        }
+
+        fn drawn_leaf(s: &Hash) -> u64 {
+            crate::draw::point(s, SEL_POINT)[1] % 3
+        }
+
+        #[test]
+        fn honest_selections_and_candidates_pass_and_round_trip() {
+            let kit = build(Fault::None);
+            let mut seen = [0; 3];
+            for s in seeds() {
+                let op = kit.open(&s).unwrap();
+                assert_eq!(CompSelOpening::decode(&op.encode()), Some(op.clone()));
+                kit.verify(&s).unwrap_or_else(|e| panic!("leaf {}: {e:?}", drawn_leaf(&s)));
+                seen[drawn_leaf(&s) as usize] += 1;
+            }
+            assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+        }
+
+        #[test]
+        fn forged_selections_are_caught() {
+            for (fault, leaf) in [(Fault::LowRows, 0), (Fault::LowBlocks, 1), (Fault::OutsideCandidates, 2)] {
+                let kit = build(fault);
+                let draws: Vec<Result<(), Fail>> = seeds().filter(|s| drawn_leaf(s) == leaf).map(|s| kit.verify(&s)).collect();
+                let caught = draws.iter().filter(|r| **r == Err(Fail::Mismatch)).count();
+                assert!(caught * 3 > draws.len(), "leaf {leaf}: {caught} of {}", draws.len());
+                assert!(draws.iter().all(|r| r.is_ok() || *r == Err(Fail::Mismatch)));
+            }
+        }
+
+        #[test]
+        fn a_tampered_row_or_query_is_refused() {
+            let kit = build(Fault::None);
+            let s = seeds().next().unwrap();
+            let mut op = kit.open(&s).unwrap();
+            op.rows[0].bytes[3] ^= 1;
+            assert_eq!(verify_comp_sel_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op), Err(Fail::Trace));
+            let mut op = kit.open(&s).unwrap();
+            op.iq.bytes[0] ^= 1;
+            assert_eq!(verify_comp_sel_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op), Err(Fail::Trace));
+            let mut op = kit.open(&s).unwrap();
+            op.rows.pop();
+            assert_eq!(verify_comp_sel_point(&kit.tier, &kit.ctx, &kit.resp(), &s, &op), Err(Fail::Shape));
+        }
+    }
+
+    #[test]
+    fn pooling_needs_one_gate_per_member() {
+        let (a, b, w) = (vec![1.0f32; 512], vec![2.0f32; 512], vec![1.0f32; 512]);
+        assert!(comp_latent(&[&a, &b], None, &w, 1e-20).is_none());
+        assert!(comp_latent(&[&a, &b], Some(&[&a]), &w, 1e-20).is_none());
+        let x = comp_latent(&[&a, &b], Some(&[&w, &w]), &w, 1e-20).unwrap();
+        assert!(x.iter().all(|&v| (v - 1.0).abs() < 1e-9));
+    }
+}

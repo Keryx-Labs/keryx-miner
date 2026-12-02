@@ -82,7 +82,7 @@ pub(crate) fn in_layout(leaf: &[u8], layout: u8) -> Vec<u8> {
 }
 
 /// Committed batch size and input layout of a Q8_0 product at position `t`.
-pub(crate) fn layout_at(t: u64, n_prompt: u32) -> (u32, u8) {
+pub fn layout_at(t: u64, n_prompt: u32) -> (u32, u8) {
     let ub = expected_ubatch(t, n_prompt);
     (ub, layout_for(ub, quant::Q8_0))
 }
@@ -192,7 +192,7 @@ impl Model {
 
     /// Prefix context: identity table, two manifest entries after the product.
     pub fn prefix_ctx(&self, offset: u32) -> PrefixCtx {
-        PrefixCtx { table: std::array::from_fn(|b| b as u32), offset, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0 }
+        PrefixCtx { table: std::array::from_fn(|b| b as u32), offset, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0, pre_norm: crate::manifest::NONE }
     }
 
     /// Layer-0 input of token `tok`, as the kernel commits it.
@@ -311,6 +311,7 @@ impl Model {
             x_path: b3_path(&resp.pos_leaves[t], 0),
             embd: (self.entry_opening(1), self.range(e.chunk_base + tok * rb / 32, e.chunk_base + (tok * rb + rb - 1) / 32)),
             norm: (self.entry_opening(2), self.range(n.chunk_base, n.chunk_base + (4 * K as u64 - 1) / 32)),
+            pre_norm: Default::default(),
         });
         o
     }

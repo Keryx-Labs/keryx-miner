@@ -8,8 +8,8 @@ use keryx_verifiable_inference::manifest::{self, Chain, Entry};
 use borsh::{BorshDeserialize, BorshSerialize};
 use keryx_verifiable_inference::merkle::{b3_chunk_cv, b3_path, b3_root, rt_range_proof, Hash, B3_CHUNK};
 use keryx_verifiable_inference::opening::{
-    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening, Point, PrefixPoint,
-    ResidAdd, ResidOpening, ResidPoint, ResidSrc,
+    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, HcAdd, HcMoe, HcSource, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening, SplitMoe, SplitOut,
+    Point, PrefixPoint, ResidAdd, ResidOpening, ResidPoint, ResidSrc,
 };
 use keryx_verifiable_inference::prefix::{self, PrefixCtx};
 use keryx_verifiable_inference::verify::{self, ResponseCtx, TierCtx};
@@ -26,13 +26,38 @@ pub const STAGE_1A: u8 = 1;
 /// Points opened per audited response.
 pub const POINTS: u32 = draw::POINTS;
 
-/// Serialized manifests of the tiers, in tier order; `None` = no manifest.
-const MANIFESTS: [Option<&[u8]>; 5] = [
+/// Trace slots: the H14 tiers in tier order, then the traced H18 tiers.
+pub(crate) const SLOTS: usize = 13;
+
+/// Slot of each H18 tier; `None` = not traced. MUST follow the node's `TRACE_TIERS_H18`.
+const H18_SLOTS: [Option<u8>; crate::models::H18_TIER_COUNT] = [Some(6), Some(5), Some(8), Some(7), Some(9), Some(12), Some(10), Some(11)];
+
+/// Slot whose prefix context a slot uses.
+const CTX_SLOT: [usize; SLOTS] = [0, 1, 2, 3, 4, 0, 0, 2, 0, 0, 0, 0, 0];
+
+/// Trace slot of `model_id` serving `tier`; `None` = the tier is not traced.
+pub fn slot(model_id: &[u8; 32], tier: u8) -> Option<u8> {
+    if crate::models::H18_LINEUP.iter().any(|m| m.model_id == *model_id) {
+        return H18_SLOTS.get(tier as usize).copied().flatten();
+    }
+    ((tier as usize) < 5).then_some(tier)
+}
+
+/// Serialized manifests of the slots; `None` = no manifest.
+const MANIFESTS: [Option<&[u8]>; SLOTS] = [
     Some(include_bytes!("../assets/trace-manifests/tier0.bin")),
     Some(include_bytes!("../assets/trace-manifests/tier1.bin")),
     Some(include_bytes!("../assets/trace-manifests/tier2.bin")),
     Some(include_bytes!("../assets/trace-manifests/tier3.bin")),
     None,
+    Some(include_bytes!("../assets/trace-manifests/h18-tier1.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier0.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier3.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier2.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier4.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier6.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier7.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h18-tier5.bin")),
 ];
 
 /// Prefix contexts of the audited tiers, in tier order. MUST equal the node's `TRACE_PREFIXES`.
@@ -60,7 +85,7 @@ const PREFIXES: [Option<PrefixCtx>; 5] = [
         embd_entry: 249,
         norm_entry: 250,
         eps: 9.999999974752427e-07,
-        embd_scale: 1.0,
+        embd_scale: 1.0, pre_norm: manifest::NONE,
     }),
     Some(PrefixCtx {
         table: [
@@ -85,7 +110,7 @@ const PREFIXES: [Option<PrefixCtx>; 5] = [
         embd_entry: 361,
         norm_entry: 362,
         eps: 9.999999747378752e-06,
-        embd_scale: 1.0,
+        embd_scale: 1.0, pre_norm: manifest::NONE,
     }),
     Some(PrefixCtx {
         table: [
@@ -110,7 +135,7 @@ const PREFIXES: [Option<PrefixCtx>; 5] = [
         embd_entry: 329,
         norm_entry: 330,
         eps: 9.999999974752427e-07,
-        embd_scale: 61.967735290527344,
+        embd_scale: 61.967735290527344, pre_norm: manifest::NONE,
     }),
     Some(PrefixCtx {
         table: [
@@ -135,7 +160,7 @@ const PREFIXES: [Option<PrefixCtx>; 5] = [
         embd_entry: 497,
         norm_entry: 498,
         eps: 9.999999974752427e-07,
-        embd_scale: 1.0,
+        embd_scale: 1.0, pre_norm: manifest::NONE,
     }),
     None,
 ];
@@ -145,53 +170,325 @@ pub const STAGE_CHAIN: u8 = keryx_verifiable_inference::chain::STAGE_CHAIN;
 
 /// Serialized stage-2 manifests (`KXMANIF2`), in tier order. MUST equal the node's
 /// `TRACE_CHAINS_H15` manifests.
-const CHAIN_MANIFESTS: [&[u8]; 5] = [
+const CHAIN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/chain-tier0.bin"),
     include_bytes!("../assets/trace-manifests/chain-tier1.bin"),
     include_bytes!("../assets/trace-manifests/chain-tier2.bin"),
     include_bytes!("../assets/trace-manifests/chain-tier3.bin"),
     include_bytes!("../assets/trace-manifests/chain-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier1.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier0.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier3.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier2.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier6.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier7.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h18-tier5.bin"),
 ];
 
 /// Serialized manifests under the attention rule (attention and recurrent descriptors), in tier
 /// order. MUST equal the node's `TRACE_ATTN_H_NEXT` manifests.
-const ATTN_MANIFESTS: [&[u8]; 5] = [
+const ATTN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/attn-tier0.bin"),
     include_bytes!("../assets/trace-manifests/attn-tier1.bin"),
     include_bytes!("../assets/trace-manifests/attn-tier2.bin"),
     include_bytes!("../assets/trace-manifests/attn-tier3.bin"),
     include_bytes!("../assets/trace-manifests/attn-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier1.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier0.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier3.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier2.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier6.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier7.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h18-tier5.bin"),
 ];
 
 /// Attention layers, recurrent layers and sequence heads of each manifest under the attention
 /// rule. MUST equal the node's `TRACE_ATTN_H_NEXT`.
-const ATTN_SEQ: [(u32, u32, u32); 5] = [(8, 24, 32), (40, 0, 2), (48, 0, 8), (16, 48, 48), (7, 20, 32)];
+const ATTN_SEQ: [(u32, u32, u32, u32, u32, u32); SLOTS] = [
+    (8, 24, 32, 0, 0, 0),
+    (40, 0, 2, 0, 0, 0),
+    (48, 0, 8, 0, 0, 0),
+    (16, 48, 48, 0, 0, 0),
+    (7, 20, 32, 0, 0, 0),
+    (8, 24, 32, 0, 0, 0),
+    (8, 24, 32, 0, 0, 0),
+    (48, 0, 8, 0, 0, 0),
+    (30, 0, 8, 0, 0, 0),
+    (16, 48, 48, 0, 0, 0),
+    (11, 34, 64, 11, 0, 0),
+    (40, 0, 1, 9, 4, 2),
+    (7, 35, 32, 0, 0, 0),
+];
 
 /// Positions between recurrent state checkpoints when a manifest has no recurrent layer.
 const DEFAULT_INTERVAL: u32 = 48;
 
 /// Stage-2 chain context of each tier, with the prefix embedding and norm entries of its
 /// manifest. MUST equal the node's `TRACE_CHAINS_H15`.
-const CHAIN_CTX: [Option<(ChainCtx, u32, u32)>; 5] = [
-    Some((ChainCtx { n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
-    Some((ChainCtx { n_layers: 40, layer_base: 523, embd_entry: 361, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 361, 362)),
-    Some((ChainCtx { n_layers: 48, layer_base: 523, embd_entry: 329, eps: 9.999999974752427e-07, embd_scale: 61.967735290527344, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 329, 330)),
-    Some((ChainCtx { n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
-    Some((ChainCtx { n_layers: 27, layer_base: 503, embd_entry: 395, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 395, 396)),
+const CHAIN_CTX: [Option<(ChainCtx, u32, u32)>; SLOTS] = [
+    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
+    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 523, embd_entry: 361, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 361, 362)),
+    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 48, layer_base: 523, embd_entry: 329, eps: 9.999999974752427e-07, embd_scale: 61.967735290527344, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 329, 330)),
+    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
+    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 27, layer_base: 503, embd_entry: 395, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 395, 396)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 316, embd_entry: 250, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 250, 251)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30, n_layers: 30, layer_base: 568, embd_entry: 266, eps: 9.999999974752427e-07, embd_scale: 53.06599807739258, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 266, 267)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 626, embd_entry: 496, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 496, 497)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 45, layer_base: 1079, embd_entry: 802, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 802, manifest::NONE)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
+    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 42, layer_base: 735, embd_entry: 569, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 569, 570)),
 ];
 
-/// Entries of the stage-2 manifest of `tier` and its product count.
-pub fn chain_manifest(tier: u8) -> Option<keryx_verifiable_inference::manifest::Manifest> {
-    keryx_verifiable_inference::manifest::read_file(CHAIN_MANIFESTS.get(tier as usize)?)
+/// Positions whose head output a decision opening reads: every marker, then the pointer.
+pub fn decision_positions(tokens: &[i32], n_prompt: u32, dctx: &keryx_verifiable_inference::decision::DecisionCtx) -> Vec<u32> {
+    let n = (n_prompt as usize).min(tokens.len());
+    let mut p: Vec<u32> = (0..n).filter(|&i| tokens[i] == dctx.marker_tok as i32).map(|i| i as u32).collect();
+    p.push(n_prompt.saturating_sub(1));
+    p
 }
 
-/// Stage-2 chain context of `tier`, and its prefix context on the stage-2 manifest.
-pub fn chain_ctx(tier: u8) -> Option<(ChainCtx, PrefixCtx)> {
-    let (ctx, embd, norm) = (*CHAIN_CTX.get(tier as usize)?)?;
-    let prefix = PREFIXES.get(tier as usize)?.clone().map(|p| PrefixCtx { embd_entry: embd, norm_entry: norm, ..p });
-    let prefix = match (tier, prefix) {
+/// The decision opening of `trace` under `seed`, from the head outputs `ys` replayed at
+/// [`decision_positions`]; the answer is rebuilt from them and checked against its commitment.
+pub fn decision_opening(
+    m: &TierManifest,
+    trace: &ResponseTrace,
+    dctx: &keryx_verifiable_inference::decision::DecisionCtx,
+    seed: &Hash,
+    response_txid: [u8; 32],
+    ys: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    use keryx_verifiable_inference::decision::{score, DecisionAnswer, DECISION_POINT};
+    use keryx_verifiable_inference::opening::{DecisionLeaf, DecisionOpening};
+    let rec = &trace.record;
+    if !dctx.labels.is_empty() {
+        return label_opening(m, trace, dctx, seed, response_txid, ys);
+    }
+    let pos = decision_positions(&trace.tokens, rec.n_prompt, dctx);
+    let n = pos.len() - 1;
+    if n == 0 || ys.len() != pos.len() {
+        return Err("decision head outputs missing".into());
+    }
+    let leaf = 2 * dctx.head_rank + 1;
+    if pos.iter().zip(ys).any(|(&t, y)| *blake3::hash(y).as_bytes() != rec.leaf(t as u64, leaf)) {
+        return Err("a replayed head output does not reproduce the trace".into());
+    }
+    let floats = |y: &[u8]| y.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+    let q = floats(&ys[n]);
+    if q.len() != m.entry(dctx.head_rank as u64).m as usize || q.len() % 2 != 0 {
+        return Err("head output of an unexpected width".into());
+    }
+    let half = q.len() / 2;
+    let scores: Vec<f32> = ys[..n].iter().map(|y| score(&q[..half], &floats(y)[half..]).0 as f32).collect();
+    let answer = DecisionAnswer { positions: pos[..n].to_vec(), scores }.encode();
+    if Some(DecisionAnswer::commitment(&answer)) != rec.tokens_root {
+        return Err("the rebuilt answer does not match its commitment".into());
+    }
+    let i = (draw::point(seed, DECISION_POINT)[0] % n as u64) as usize;
+    let leaf_at = |t: u32, c: u64, y: &[u8]| -> Option<DecisionLeaf> {
+        Some(DecisionLeaf {
+            n_ubatch: *rec.ubatch.get(t as usize)?,
+            pos_path: b3_path(&rec.pos_roots, t as usize),
+            meta_path: b3_path(rec.leaves_at(t as u64), rec.n_leaves - 1),
+            y: leaf_chunk(rec, t as u64, leaf, y, c)?,
+        })
+    };
+    let (Some(marker), Some(pointer)) = (leaf_at(pos[i], 1, &ys[i]), leaf_at(pos[n], 0, &ys[n])) else {
+        return Err("decision leaves unavailable".into());
+    };
+    let op = DecisionOpening {
+        response_txid,
+        roots: trace.seq.as_ref().map(|s| (rec.trace_root, s.root)),
+        head: m.entry_opening(dctx.head_rank as u64),
+        answer,
+        marker,
+        pointer,
+    };
+    Ok(op.encode())
+}
+
+/// The label decision opening: `ys` holds the output head at the last prompt position, the answer
+/// is the one over the first labels whose commitment the trace carries.
+fn label_opening(
+    m: &TierManifest,
+    trace: &ResponseTrace,
+    dctx: &keryx_verifiable_inference::decision::DecisionCtx,
+    seed: &Hash,
+    response_txid: [u8; 32],
+    ys: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    use keryx_verifiable_inference::decision::{DecisionAnswer, DECISION_POINT};
+    use keryx_verifiable_inference::opening::{DecisionLeaf, DecisionOpening};
+    let rec = &trace.record;
+    let t = rec.n_prompt.checked_sub(1).ok_or("empty decision prompt")?;
+    let leaf = 2 * dctx.head_rank + 1;
+    let [y] = ys else { return Err("decision head outputs missing".into()) };
+    if *blake3::hash(y).as_bytes() != rec.leaf(t as u64, leaf) {
+        return Err("a replayed head output does not reproduce the trace".into());
+    }
+    if y.len() as u64 != 4 * m.entry(dctx.head_rank as u64).m {
+        return Err("head output of an unexpected width".into());
+    }
+    let logit = |tok: u32| y.get(4 * tok as usize..4 * tok as usize + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let answer = (1..=dctx.labels.len())
+        .filter_map(|n| {
+            let scores = dctx.labels[..n].iter().map(|&l| logit(l)).collect::<Option<Vec<f32>>>()?;
+            let a = DecisionAnswer { positions: dctx.labels[..n].to_vec(), scores }.encode();
+            (Some(DecisionAnswer::commitment(&a)) == rec.tokens_root).then_some(a)
+        })
+        .next()
+        .ok_or("the rebuilt answer does not match its commitment")?;
+    let n = DecisionAnswer::decode(&answer).ok_or("malformed rebuilt answer")?.positions.len();
+    let i = (draw::point(seed, DECISION_POINT)[0] % n as u64) as usize;
+    let c = 4 * dctx.labels[i] as u64 / B3_CHUNK as u64;
+    let pointer = DecisionLeaf {
+        n_ubatch: *rec.ubatch.get(t as usize).ok_or("no batch of the last position")?,
+        pos_path: b3_path(&rec.pos_roots, t as usize),
+        meta_path: b3_path(rec.leaves_at(t as u64), rec.n_leaves - 1),
+        y: leaf_chunk(rec, t as u64, leaf, y, c).ok_or("decision leaves unavailable")?,
+    };
+    let op = DecisionOpening {
+        response_txid,
+        roots: trace.seq.as_ref().map(|s| (rec.trace_root, s.root)),
+        head: m.entry_opening(dctx.head_rank as u64),
+        answer,
+        marker: DecisionLeaf::default(),
+        pointer,
+    };
+    Ok(op.encode())
+}
+
+/// Prefix context of the H18 decision tier. MUST equal the node's `KEV_PREFIX`.
+static KEV_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { offset: 1, embd_entry: 250, norm_entry: 251, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H18 tier 3. MUST equal the node's `INKLING_2_MINI_PREFIX`.
+static INKLING_2_MINI_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { offset: 5, embd_entry: 737, norm_entry: 739, pre_norm: 1047, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H18 tier 2. MUST equal the node's `GEMMA_4_26B_A4B_PREFIX`.
+static GEMMA_4_26B_A4B_PREFIX: PrefixCtx = match PREFIXES {
+    [_, _, Some(p), ..] => PrefixCtx { embd_entry: 266, norm_entry: 267, embd_scale: 53.06599807739258, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H18 tier 4. MUST equal the node's `QWEN3_8_TURBO_PREFIX`.
+static QWEN3_8_TURBO_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { embd_entry: 496, norm_entry: 497, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H18 tier 5. MUST equal the node's `GLM5_3_FLASH_PREFIX`.
+/// Prefix context of the H18 tier 6. MUST equal the node's `DEEPSEEK41_PREFIX`.
+static DEEPSEEK41_PREFIX: PrefixCtx = PrefixCtx {
+    table: [
+        191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206,
+        207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222,
+        223, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+        34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+        66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+        82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 224,
+        225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240,
+        241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256,
+        257, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 258, 109, 110,
+        111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+        127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
+        143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
+        159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174,
+        175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190,
+    ],
+    offset: 5,
+    embd_entry: 546,
+    norm_entry: manifest::NONE,
+    eps: 9.999999682655225e-21,
+    embd_scale: 1.0, pre_norm: manifest::NONE,
+};
+
+static GLM5_3_FLASH_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { offset: 13, embd_entry: 802, norm_entry: manifest::NONE, eps: 9.999999747378752e-06, embd_scale: 1.0, pre_norm: manifest::NONE, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H18 tier 5. MUST equal the node's `LING_3_2_AIR_PREFIX`.
+static LING_3_2_AIR_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { offset: 6, embd_entry: 569, norm_entry: 570, eps: 9.999999974752427e-07, embd_scale: 1.0, pre_norm: manifest::NONE, ..p },
+    _ => panic!(),
+};
+
+/// Slot of the decision tier.
+const DECISION_SLOT: u8 = 6;
+
+/// Pointer head of the decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H18`.
+pub const DECISION_CTX: keryx_verifiable_inference::decision::DecisionCtx =
+    keryx_verifiable_inference::decision::DecisionCtx { head_rank: 248, marker_tok: 248_050, pointer_tok: 248_062, labels: &[] };
+
+/// Label token of each GLiDE-9B option code. MUST equal the node's `GLIDE_9B_LABELS`.
+pub const GLIDE_9B_LABELS: [u32; 255] = [
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 5840, 1803, 1646, 1745, 13276, 8018, 1825, 28946, 15015, 29595,
+    11568, 939, 1354, 1058, 18183, 2456, 88898, 905, 1846, 802, 33869, 7839,
+    14006, 2860, 2926, 22828, 6844, 9798, 4738, 9265, 11261, 19278, 36513, 93801,
+    8335, 14544, 85266, 9110, 28000, 15137, 4525, 25261, 12717, 7116, 17078, 14497,
+    57339, 74909, 52072, 19305, 4887, 12607, 3580, 6281, 2036, 9362, 8533, 2080,
+    10911, 2925, 3040, 9690, 27731, 8023, 6901, 8702, 6211, 1123, 16307, 18990,
+    64045, 63037, 33380, 6151, 3392, 5449, 3967, 1113, 5095, 51923, 49600, 17099,
+    51483, 17756, 16037, 8135, 30237, 5683, 9992, 7444, 5751, 10284, 20887, 59884,
+    52396, 16103, 67547, 18535, 8006, 7263, 1425, 6878, 14453, 9097, 44072, 76089,
+    68720, 2662, 2629, 923, 6548, 8924, 52194, 622, 1515, 1300, 37523, 44473,
+    36530, 3152, 93924, 3505, 15731, 6542, 14176, 11091, 1686, 11660, 80440, 18836,
+    26132, 5934, 24794, 40229, 3660, 11361, 10191, 8225, 3860, 78413, 17680, 15900,
+    78138, 15653, 5213, 22150, 39500, 10460, 35131, 21563, 43194, 27127, 3697, 20011,
+    24368, 15058, 23658, 8362, 16035, 24583, 52857, 38403, 60456, 81519, 40097, 16522,
+    29722, 21756, 18567, 1736, 48043, 87013, 22456, 23165, 55523, 13097, 50397, 41741,
+    23073, 6401, 86538, 16585, 11622, 2464, 84982, 75516, 36984, 58795, 47217, 59675,
+    5681, 3151, 1271, 887, 5203, 2685, 1849, 72470, 5370, 74063, 27629, 1655,
+    1728, 669, 3682, 3191, 59865, 2712, 1580, 922, 77243, 2990, 78493, 5228,
+    2750, 42711, 44568, 56402, 48236, 38993, 43559, 61250, 32942, 86302, 25310, 26313,
+    81770, 12185, 78382,
+];
+
+/// Slot of the label decision tier.
+const LABEL_SLOT: u8 = 5;
+
+/// Output-head labels of the label decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H18[1]`.
+pub const LABEL_CTX: keryx_verifiable_inference::decision::DecisionCtx = keryx_verifiable_inference::decision::DecisionCtx {
+    head_rank: 248,
+    marker_tok: keryx_verifiable_inference::manifest::NONE,
+    pointer_tok: 271,
+    labels: &GLIDE_9B_LABELS,
+};
+
+/// Decision head of `slot`; `None` for a chat slot.
+pub fn decision_ctx(slot: u8) -> Option<keryx_verifiable_inference::decision::DecisionCtx> {
+    match slot {
+        DECISION_SLOT => Some(DECISION_CTX),
+        LABEL_SLOT => Some(LABEL_CTX),
+        _ => None,
+    }
+}
+
+/// Entries of the stage-2 manifest of `slot` and its product count.
+pub fn chain_manifest(slot: u8) -> Option<keryx_verifiable_inference::manifest::Manifest> {
+    keryx_verifiable_inference::manifest::read_file(CHAIN_MANIFESTS.get(slot as usize)?)
+}
+
+/// Stage-2 chain context of `slot`, and its prefix context on the stage-2 manifest.
+pub fn chain_ctx(slot: u8) -> Option<(ChainCtx, PrefixCtx)> {
+    let (ctx, embd, norm) = (*CHAIN_CTX.get(slot as usize)?)?;
+    let prefix = prefix_ctx(slot).cloned().map(|p| PrefixCtx { embd_entry: embd, norm_entry: norm, ..p });
+    let prefix = match (slot, prefix) {
         (_, Some(p)) => p,
-        (4, None) => PrefixCtx { table: PREFIXES[0].clone()?.table, offset: KIMI_PREFIX_OFFSET, embd_entry: embd, norm_entry: norm, eps: ctx.eps, embd_scale: ctx.embd_scale },
+        (4, None) => PrefixCtx { table: PREFIXES[0].clone()?.table, offset: KIMI_PREFIX_OFFSET, embd_entry: embd, norm_entry: norm, eps: ctx.eps, embd_scale: ctx.embd_scale, pre_norm: manifest::NONE },
         _ => return None,
     };
     Some((ctx, prefix))
@@ -201,9 +498,19 @@ pub fn chain_ctx(tier: u8) -> Option<(ChainCtx, PrefixCtx)> {
 pub const KIMI_PREFIX_OFFSET: u32 = 6;
 
 
-/// The prefix context of `tier`; `None` = no manifest.
-pub fn prefix_ctx(tier: u8) -> Option<&'static PrefixCtx> {
-    PREFIXES.get(tier as usize).and_then(|p| p.as_ref())
+/// The prefix context of `slot`; `None` = no manifest.
+pub fn prefix_ctx(slot: u8) -> Option<&'static PrefixCtx> {
+    match slot {
+        DECISION_SLOT => return Some(&KEV_PREFIX),
+        7 => return Some(&INKLING_2_MINI_PREFIX),
+        8 => return Some(&GEMMA_4_26B_A4B_PREFIX),
+        9 => return Some(&QWEN3_8_TURBO_PREFIX),
+        10 => return Some(&GLM5_3_FLASH_PREFIX),
+        11 => return Some(&DEEPSEEK41_PREFIX),
+        12 => return Some(&LING_3_2_AIR_PREFIX),
+        _ => {}
+    }
+    PREFIXES.get(*CTX_SLOT.get(slot as usize)?).and_then(|p| p.as_ref())
 }
 
 /// Whether a response accepted at `accepted_daa` is opened under the prefix rule.
@@ -253,27 +560,27 @@ impl TierManifest {
         Some(Self { entries, n_products, leaves, m_t, chain: None })
     }
 
-    /// The stage-2 manifest of `tier` with its chain context.
-    pub fn for_chain(tier: u8) -> Option<Self> {
-        let (ctx, _) = chain_ctx(tier)?;
-        let m = Self::parse(Self::raw_chain(tier)?)?;
+    /// The stage-2 manifest of `slot` with its chain context.
+    pub fn for_chain(slot: u8) -> Option<Self> {
+        let (ctx, _) = chain_ctx(slot)?;
+        let m = Self::parse(Self::raw_chain(slot)?)?;
         Some(Self { chain: Some(ctx), ..m })
     }
 
-    pub fn raw_chain(tier: u8) -> Option<&'static [u8]> {
-        CHAIN_MANIFESTS.get(tier as usize).copied()
+    pub fn raw_chain(slot: u8) -> Option<&'static [u8]> {
+        CHAIN_MANIFESTS.get(slot as usize).copied()
     }
 
-    /// The manifest of `tier` under the attention rule, with its chain context.
-    pub fn for_attn(tier: u8) -> Option<Self> {
-        let (mut ctx, _) = chain_ctx(tier)?;
-        (ctx.n_attn, ctx.n_recur, ctx.seq_heads) = *ATTN_SEQ.get(tier as usize)?;
-        let m = Self::parse(Self::raw_attn(tier)?)?;
+    /// The manifest of `slot` under the attention rule, with its chain context.
+    pub fn for_attn(slot: u8) -> Option<Self> {
+        let (mut ctx, _) = chain_ctx(slot)?;
+        (ctx.n_attn, ctx.n_recur, ctx.seq_heads, ctx.n_sel, ctx.n_comp, ctx.n_engram) = *ATTN_SEQ.get(slot as usize)?;
+        let m = Self::parse(Self::raw_attn(slot)?)?;
         Some(Self { chain: Some(ctx), ..m })
     }
 
-    pub fn raw_attn(tier: u8) -> Option<&'static [u8]> {
-        ATTN_MANIFESTS.get(tier as usize).copied()
+    pub fn raw_attn(slot: u8) -> Option<&'static [u8]> {
+        ATTN_MANIFESTS.get(slot as usize).copied()
     }
 
     /// Sequence layout for the engine: one `(layer, kind, slot, heads, head_dim)` row per
@@ -283,9 +590,13 @@ impl TierManifest {
         for (e, _) in &self.entries {
             let Chain::Layer(ll) = e.chain else { continue };
             if let Some(a) = ll.attn {
-                out.push([ll.layer, if a.mla_rank > 0 { 2 } else { 1 }, a.slot, a.n_head_kv, a.head_dim]);
+                // compressed attention caches keys only, and its source layers write the compressed rows
+                out.push([ll.layer, if a.mla_rank > 0 || ll.comp.is_some() { 2 } else { 1 }, a.slot, a.n_head_kv, a.head_dim]);
+                if let Some(c) = ll.comp.filter(|c| c.ratio > 0 && c.src == ll.layer) {
+                    out.push([ll.layer, 5, c.slot, 1, c.row_len]);
+                }
             } else if let Some(r) = ll.recur {
-                out.push([ll.layer, if r.kind == manifest::RECUR_KDA { 4 } else { 3 }, r.slot, r.n_v_heads, r.head_dim]);
+                out.push([ll.layer, if manifest::per_key_decay(r.kind) { 4 } else { 3 }, r.slot, r.n_v_heads, r.head_dim]);
             }
         }
         out
@@ -302,9 +613,9 @@ impl TierManifest {
             .unwrap_or(DEFAULT_INTERVAL)
     }
 
-    /// The embedded manifest of `tier`; `None` = no manifest.
-    pub fn for_tier(tier: u8) -> Option<Self> {
-        MANIFESTS.get(tier as usize).copied().flatten().and_then(Self::parse)
+    /// The embedded manifest of `slot`; `None` = no manifest.
+    pub fn for_tier(slot: u8) -> Option<Self> {
+        MANIFESTS.get(slot as usize).copied().flatten().and_then(Self::parse)
     }
 
     /// The manifest the node holds for a response accepted at `accepted_daa`: the embedded one
@@ -331,7 +642,7 @@ impl TierManifest {
     /// then the meta leaf.
     pub fn n_leaves(&self) -> usize {
         match &self.chain {
-            Some(c) => chain::n_pos_leaves(self.n_products as u64, c.n_layers as u64, if c.n_used > 0 { c.n_layers as u64 } else { 0 }) as usize,
+            Some(c) => (chain::n_pos_leaves(self.n_products as u64, c.n_layers as u64, if c.n_used > 0 { c.n_layers as u64 } else { 0 }) + c.n_sel as u64 + c.n_engram as u64 + c.n_moe_out as u64) as usize,
             None => 2 * self.n_products as usize + 1,
         }
     }
@@ -433,6 +744,9 @@ impl TraceRecord {
             if ctx.trim_last && before_output {
                 pos[chain::resid_leaf(np, last, Resid::Attn) as usize] = empty;
                 pos[chain::resid_leaf(np, last, Resid::Out) as usize] = empty;
+                if ctx.n_moe_out > 0 {
+                    pos[chain::moe_out_leaf(np, &ctx, last) as usize] = empty;
+                }
             }
             if ctx.n_used > 0 {
                 for l in 0..ctx.n_layers as u64 {
@@ -611,11 +925,14 @@ pub fn chained_deadline(own: u64, open_ends: &[u64], seed_daa: u64, work: u64) -
     open_ends.iter().copied().filter(|e| *e >= seed_daa).max().map_or(own, |end| own.max(end + OPEN_AUDIT_WORK_PASSES * work))
 }
 
-/// Serving work of one request under the node's v3 window. MUST equal the node's `service_work_daa`.
-pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32) -> u64 {
+/// Serving work of one request accepted at `accepted_daa` under the node's v3 window. MUST equal
+/// the node's `service_work_daa`.
+pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, accepted_daa: u64) -> u64 {
     const RATE: [u64; 5] = [90, 180, 85, 70, 35];
+    const RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
     const MAX_TOKENS_CAP: u32 = 4_096;
-    let rate = RATE[(tier as usize).min(RATE.len() - 1)];
+    let rates: &[u64] = if accepted_daa >= crate::pom::h18_activation_daa() { RATE_H18 } else { &RATE };
+    let rate = rates[(tier as usize).min(rates.len() - 1)];
     2 * (n_prompt as u64).div_ceil(100) + (rate * generated.min(MAX_TOKENS_CAP) as u64).div_ceil(100)
 }
 
@@ -823,6 +1140,7 @@ pub fn build_prefix_point(m: &TierManifest, rec: &TraceRecord, ctx: &PrefixCtx, 
         x_path: b3_path(pos_leaves, 0),
         embd: (m.entry_opening(ctx.embd_entry as u64), range_proof(index, first, last)?),
         norm: (m.entry_opening(ctx.norm_entry as u64), range_proof(index, norm.chunk_base, norm_last)?),
+        pre_norm: Default::default(),
     })
 }
 
@@ -843,15 +1161,73 @@ pub struct ResidDraw {
     pub c: u64,
     /// Routed experts added with it.
     pub moe: Option<manifest::MoeLinks>,
+    /// Hyper-connection streams of the layer: the drawn chunk is chunk `c` of stream `stream`.
+    pub hc: Option<manifest::HcLinks>,
+    pub stream: u64,
+    /// Streams after the n-gram lookup of the layer, which its attention half reads.
+    pub engram_out: Option<u32>,
+    /// Slot of a looped block-residual model and its site: 0 the attention half, 1 the MoE
+    /// output (leaf `moe_out`), 2 the layer output.
+    pub looped: Option<manifest::LoopLinks>,
+    pub site: u8,
+    pub moe_out: u32,
+    /// Split FFN layer (same three sites) and its dense down product.
+    pub split: Option<manifest::SplitFfnLinks>,
+    pub down: u64,
 }
 
 impl ResidDraw {
     pub fn dst_leaf(&self, np: u64) -> u32 {
+        if (self.looped.is_some() || self.split.is_some()) && self.site == 1 {
+            return self.moe_out;
+        }
         chain::resid_leaf(np, self.layer, self.kind) as u32
     }
 
+    /// The leaf a looped slot's output convolution reads, and the positions of its taps.
+    pub fn conv_taps(&self) -> Option<(u32, std::ops::RangeInclusive<u64>)> {
+        self.looped?;
+        let leaf = match self.site {
+            0 => 2 * self.rank as u32 + 1,
+            2 => self.moe_out,
+            _ => return None,
+        };
+        Some((leaf, self.t.saturating_sub(manifest::CONV_LEN as u64 - 1)..=self.t))
+    }
+
+    /// Chunk of the drawn residual leaf: stream `stream`, chunk `c` of it.
+    pub fn dst_chunk(&self, per: u64) -> u64 {
+        self.stream * per + self.c
+    }
+
+    /// Chunks per stream of a hyper-connection layer of `dim` values.
+    pub fn per_stream(dim: u64) -> u64 {
+        4 * dim / B3_CHUNK as u64
+    }
+
+    /// Mix product output of the half the residual closes.
+    pub fn hc_mixes(&self) -> Option<u32> {
+        let hc = self.hc?;
+        Some(2 * if self.kind == Resid::Attn { hc.attn_fn } else { hc.ffn_fn } + 1)
+    }
+
     pub fn src_leaf(&self, np: u64) -> Option<u32> {
+        if self.split.is_some() {
+            return match self.site {
+                0 if self.layer > 0 => Some(chain::resid_leaf(np, self.layer - 1, Resid::Out) as u32),
+                2 => Some(chain::resid_leaf(np, self.layer, Resid::Attn) as u32),
+                _ => None,
+            };
+        }
+        if let Some(lp) = self.looped {
+            return match self.site {
+                0 if lp.block_start == 0 => Some(chain::resid_leaf(np, lp.prev as u64, Resid::Out) as u32),
+                2 => Some(chain::resid_leaf(np, self.layer, Resid::Attn) as u32),
+                _ => None,
+            };
+        }
         match self.kind {
+            Resid::Attn if self.engram_out.is_some() => self.engram_out,
             Resid::Attn if self.layer == 0 => None,
             Resid::Attn => Some(chain::resid_leaf(np, self.layer - 1, Resid::Out) as u32),
             Resid::Out => Some(chain::resid_leaf(np, self.layer, Resid::Attn) as u32),
@@ -867,29 +1243,96 @@ pub struct ChainDraw {
     pub prefix_t: u64,
     pub resid: ResidDraw,
     pub n_layers: u64,
+    /// Further captures the links read: the mix outputs of hyper-connection half inputs.
+    pub extra: Vec<(u64, u32)>,
 }
 
 fn link_leaf(m: &TierManifest, ctx: &ChainCtx, g_rank: u64) -> Option<Option<u32>> {
     let np = m.n_products as u64;
     let Chain::Product(pl) = m.entry(g_rank).chain else { return None };
     let layer = pl.layer as u64;
+    // the attention half of a layer with an n-gram lookup reads the streams after it
+    let engram_out = match (layer < ctx.n_layers as u64).then(|| m.entry(ctx.layer_base as u64 + layer).chain) {
+        Some(Chain::Layer(ll)) => ll.engram.map(|e| e.out_leaf),
+        _ => None,
+    };
     Some(match pl.link {
-        manifest::LINK_NONE => None,
+        manifest::LINK_NONE | manifest::LINK_ENGRAM => None,
+        manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE if engram_out.is_some() => engram_out,
         manifest::LINK_ATTN_IN if layer == 0 => None,
         manifest::LINK_ATTN_IN => Some(chain::resid_leaf(np, layer - 1, Resid::Out) as u32),
         manifest::LINK_FFN_IN => Some(chain::resid_leaf(np, layer, Resid::Attn) as u32),
         manifest::LINK_HEAD => Some(chain::resid_leaf(np, ctx.n_layers.checked_sub(1)? as u64, Resid::Out) as u32),
-        manifest::LINK_GLU | manifest::LINK_DIRECT | manifest::LINK_HEAD_SLICE => Some(2 * pl.src + 1),
+        manifest::LINK_GLU | manifest::LINK_DIRECT | manifest::LINK_HEAD_SLICE | manifest::LINK_NORMED | manifest::LINK_HEAD_GATED => Some(2 * pl.src + 1),
+        manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE if layer == 0 => None,
+        manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE => Some(chain::resid_leaf(np, layer - 1, Resid::Out) as u32),
+        manifest::LINK_HC_FFN_IN | manifest::LINK_HC_FFN_PRE => Some(chain::resid_leaf(np, layer, Resid::Attn) as u32),
+        manifest::LINK_HC_HEAD | manifest::LINK_HC_HEAD_PRE => Some(chain::resid_leaf(np, ctx.n_layers.checked_sub(1)? as u64, Resid::Out) as u32),
+        // a mix opens several leaves, all drawn as extra captures
+        manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD => None,
         _ => return None,
     })
+}
+
+/// The slot a block-residual mix link reads, and its loop descriptor.
+fn mix_slot(m: &TierManifest, ctx: &ChainCtx, pl: &manifest::ProductLink) -> Option<(u32, manifest::LoopLinks)> {
+    let slot = if pl.link == manifest::LINK_MIX_HEAD { pl.src } else { pl.layer };
+    match m.entry(ctx.layer_base as u64 + slot as u64).chain {
+        Chain::Layer(ll) if ll.layer == slot => Some((slot, ll.looped?)),
+        _ => None,
+    }
+}
+
+/// The leaves a block-residual mix link opens whole at its position: the mixed states (`None`
+/// = the normed embedding), the previous pass's states, and the controller's gain and forget
+/// outputs.
+fn mix_leaves(m: &TierManifest, ctx: &ChainCtx, pl: &manifest::ProductLink) -> Option<(Vec<Option<u32>>, Vec<Option<u32>>, Option<(u32, u32)>)> {
+    let np = m.n_products as u64;
+    let (slot, lp) = mix_slot(m, ctx, pl)?;
+    let out = |s: u32| (s != manifest::STATE_EMBD).then(|| chain::resid_leaf(np, s as u64, Resid::Out) as u32);
+    let which = match pl.link {
+        manifest::LINK_MIX_ATTN | manifest::LINK_LOOP_CTRL => pl.src.min(3) as usize,
+        manifest::LINK_MIX_FFN => 3,
+        _ => 4,
+    };
+    let ffn_side = which >= 3 && pl.link != manifest::LINK_LOOP_CTRL || (pl.link == manifest::LINK_LOOP_CTRL && pl.src == 3);
+    let mut states: Vec<Option<u32>> = if ffn_side || which == 4 { lp.ffn_blocks().into_iter().map(out).collect() } else { lp.blocks[..lp.n_blocks as usize].iter().map(|&b| out(b)).collect() };
+    states.push(match (which, ffn_side) {
+        (4, _) => out(slot),
+        (_, true) => Some(chain::resid_leaf(np, slot as u64, Resid::Attn) as u32),
+        _ => out(lp.prev),
+    });
+    let looped = lp.msg_query != manifest::NONE && which < 4;
+    let bank = if looped { lp.bank[..lp.n_bank as usize].iter().map(|&b| out(b)).collect() } else { Vec::new() };
+    let c = which.min(manifest::LOOP_CTRLS - 1);
+    let gf = (looped && pl.link != manifest::LINK_LOOP_CTRL).then(|| (2 * lp.ctrl_gain[c] + 1, 2 * lp.ctrl_forget[c] + 1));
+    Some((states, bank, gf))
 }
 
 /// The stage-2 draw of `seed` over `rec`, as the node will verify it.
 pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &Hash) -> Option<ChainDraw> {
     let ctx = m.chain?;
     let mut points = Vec::with_capacity(POINTS as usize);
+    let mut extra = Vec::new();
     for i in 0..POINTS {
         let p = draw_point(m, rec.n_prompt, rec.n_pos, seed, i)?;
+        if let Chain::Product(pl) = m.entry(p.g_rank).chain {
+            if matches!(pl.link, manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE | manifest::LINK_HC_HEAD_PRE) && pl.src != manifest::NONE {
+                extra.push((p.t, 2 * pl.src + 1));
+            }
+            if pl.link == manifest::LINK_HEAD_GATED {
+                extra.push((p.t, 2 * pl.norm + 1));
+            }
+            if matches!(pl.link, manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD) {
+                let (states, bank, gf) = mix_leaves(m, &ctx, &pl)?;
+                for l in states.into_iter().chain(bank).flatten() {
+                    extra.push((p.t, l));
+                }
+                if let Some((g, f)) = gf {
+                    extra.extend([(p.t, g), (p.t, f)]);
+                }
+            }
+        }
         points.push((p, link_leaf(m, &ctx, p.g_rank)?));
     }
     let n_layers = ctx.n_layers as u64;
@@ -897,6 +1340,34 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
         return None;
     }
     let d = draw::point(seed, chain::RESID_POINT);
+    if ctx.n_moe_out > 0 {
+        let sel = chain::resid_site(d[1], 3 * n_layers);
+        let (layer, site) = (sel / 3, (sel % 3) as u8);
+        let t = chain::resid_position(&ctx, &rec.response_ctx(), layer, d[0]).ok()?;
+        let ll = match m.entry(ctx.layer_base as u64 + layer).chain {
+            Chain::Layer(ll) if ll.layer as u64 == layer => ll,
+            _ => return None,
+        };
+        let dim = m.entry(ll.proj as u64).m;
+        let c = d[2] % (4 * dim).div_ceil(B3_CHUNK as u64).max(1);
+        let resid = ResidDraw {
+            t,
+            layer,
+            kind: if site == 0 { Resid::Attn } else { Resid::Out },
+            rank: ll.proj as u64,
+            c,
+            moe: if site == 1 { ll.moe } else { None },
+            hc: None,
+            stream: 0,
+            engram_out: None,
+            looped: if ll.split.is_some() { None } else { Some(ll.looped?) },
+            site,
+            moe_out: chain::moe_out_leaf(m.n_products as u64, &ctx, layer) as u32,
+            split: ll.split,
+            down: ll.down as u64,
+        };
+        return Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid, n_layers, extra });
+    }
     let sel = chain::resid_site(d[1], 2 * n_layers);
     let (layer, kind) = (sel / 2, if sel.is_multiple_of(2) { Resid::Attn } else { Resid::Out });
     let t = chain::resid_position(&ctx, &rec.response_ctx(), layer, d[0]).ok()?;
@@ -907,8 +1378,14 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
     let moe = ll.moe.filter(|_| kind == Resid::Out && ll.post_ffn == manifest::NONE);
     let rank = if kind == Resid::Attn { ll.proj } else { ll.down } as u64;
     let dim = m.entry(rank).m;
-    let c = d[2] % (4 * dim).div_ceil(B3_CHUNK as u64).max(1);
-    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe }, n_layers })
+    let (c, stream) = match ll.hc {
+        Some(hc) => {
+            let (s, jc, _) = chain::hc_resid_chunk(d[2], hc.n_hc as u64, dim)?;
+            (jc, s)
+        }
+        None => (d[2] % (4 * dim).div_ceil(B3_CHUNK as u64).max(1), 0),
+    };
+    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe, hc: ll.hc, stream, engram_out: ll.engram.map(|e| e.out_leaf), looped: None, site: 0, moe_out: 0, split: None, down: 0 }, n_layers, extra })
 }
 
 impl ChainDraw {
@@ -939,6 +1416,36 @@ impl ChainDraw {
             add(r.t, 2 * moe.down_exps);
             add(r.t, 2 * moe.down_exps + 1);
             add(r.t, chain::router_leaf(np, self.n_layers, r.layer) as u32);
+            if r.hc.is_some() {
+                add(r.t, 2 * moe.gate_exps);
+            }
+        }
+        if let Some(l) = r.hc_mixes() {
+            add(r.t, l);
+        }
+        if let Some((leaf, taps)) = r.conv_taps() {
+            for q in taps {
+                add(q, leaf);
+            }
+        }
+        if r.looped.is_some() {
+            if let Some(moe) = &r.moe {
+                add(r.t, 2 * moe.gate_exps);
+            }
+        }
+        if r.split.is_some() {
+            match r.site {
+                1 => add(r.t, chain::resid_leaf(np, r.layer, Resid::Attn) as u32),
+                2 => {
+                    add(r.t, 2 * r.down as u32);
+                    add(r.t, 2 * r.down as u32 + 1);
+                    add(r.t, r.moe_out);
+                }
+                _ => {}
+            }
+        }
+        for &(t, l) in &self.extra {
+            add(t, l);
         }
         out
     }
@@ -959,6 +1466,11 @@ pub fn leaf_cap(m: &TierManifest, leaf: u32) -> usize {
         return (bytes * n) as usize;
     }
     m.entries.iter().take(np).map(|(e, _)| 4 * e.m.max(e.k) as usize).max().unwrap_or(0)
+}
+
+/// Bytes per weight of a router matrix (f32 or BF16).
+fn router_width(m: &TierManifest, router: u32) -> u64 {
+    if m.entry(router as u64).wtype == keryx_verifiable_inference::quant::BF16 { 2 } else { 4 }
 }
 
 pub(crate) fn bytes_range(m: &TierManifest, index: &WeightIndex, entry: u64, offset: u64, len: u64) -> Option<(EntryOpening, ChunkRange)> {
@@ -1051,11 +1563,11 @@ pub fn chain_opening(
             },
             (manifest::LINK_GLU, Some(l)) if p.experts => {
                 let y = cap(p.t, *l)?;
-                let per_slot = m.entry(p.g_rank).k * 4 / B3_CHUNK as u64;
-                if per_slot == 0 {
+                let k = m.entry(p.g_rank).k;
+                if k == 0 || !k.is_multiple_of(32) {
                     return None;
                 }
-                let c = p.slot * per_slot + block? / chain::CHUNK_BLOCKS;
+                let c = (p.slot * k + block? * 32) / (B3_CHUNK / 4) as u64;
                 LinkOpening::Source { src: m.entry_opening(pl.src as u64), y: leaf_chunk(rec, p.t, *l, y, c)?, ids: Some(expert_ids(y, p.n_used)?) }
             }
             (manifest::LINK_HEAD_SLICE, Some(l)) => {
@@ -1073,6 +1585,87 @@ pub fn chain_opening(
                 let y = cap(p.t, *l)?;
                 let c = block? / chain::CHUNK_BLOCKS;
                 LinkOpening::Source { src: m.entry_opening(pl.src as u64), y: leaf_chunk(rec, p.t, *l, y, c)?, ids: None }
+            }
+            (manifest::LINK_HEAD_GATED, Some(l)) => {
+                let (y, gl) = (cap(p.t, *l)?, 2 * pl.norm + 1);
+                let c = block? / chain::CHUNK_BLOCKS;
+                LinkOpening::Gated { src: m.entry_opening(pl.src as u64), y: leaf_chunk(rec, p.t, *l, y, c)?, gate: leaf_chunk(rec, p.t, gl, cap(p.t, gl)?, 0)? }
+            }
+            (manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_FFN_IN | manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE, l) => {
+                let layer = m.entry_opening(ctx.layer_base as u64 + pl.layer as u64);
+                let src = match l {
+                    None => HcSource::Token(row_opening(m, index, ctx.embd_entry as u64, tok(p.t)? as u64)?),
+                    Some(l) => HcSource::Streams(leaf_bytes(rec, p.t, *l, cap(p.t, *l)?)),
+                };
+                if matches!(pl.link, manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_FFN_IN) {
+                    LinkOpening::HcIn { layer, src }
+                } else {
+                    let hc = match m.entry(ctx.layer_base as u64 + pl.layer as u64).chain {
+                        Chain::Layer(ll) => ll.hc?,
+                        _ => return None,
+                    };
+                    let n_mix = (2 + hc.n_hc as u64) * hc.n_hc as u64;
+                    // the mix whose pre the input reads (none for the first single-pass attention half)
+                    let (mixes, base) = match hc.pre_source(pl.link == manifest::LINK_HC_ATTN_PRE) {
+                        Some((_, _, base)) => (leaf_bytes(rec, p.t, 2 * pl.src + 1, cap(p.t, 2 * pl.src + 1)?), bytes_range(m, index, base as u64, 0, 4 * n_mix)?),
+                        None => (Default::default(), Default::default()),
+                    };
+                    LinkOpening::HcPre { layer, src, mixes, base, norm: norm_fragment(m, index, pl.norm as u64, block?)? }
+                }
+            }
+            (manifest::LINK_HC_HEAD_PRE, Some(l)) => {
+                let last = ctx.n_layers.checked_sub(1)? as u64;
+                let hc = match m.entry(ctx.layer_base as u64 + last).chain {
+                    Chain::Layer(ll) => ll.hc?,
+                    _ => return None,
+                };
+                let n_mix = (2 + hc.n_hc as u64) * hc.n_hc as u64;
+                LinkOpening::HcPre {
+                    layer: m.entry_opening(ctx.layer_base as u64 + last),
+                    src: HcSource::Streams(leaf_bytes(rec, p.t, *l, cap(p.t, *l)?)),
+                    mixes: leaf_bytes(rec, p.t, 2 * pl.src + 1, cap(p.t, 2 * pl.src + 1)?),
+                    base: bytes_range(m, index, hc.ffn_base as u64, 0, 4 * n_mix)?,
+                    norm: norm_fragment(m, index, pl.norm as u64, block?)?,
+                }
+            }
+            (manifest::LINK_ENGRAM, None) => crate::trace_dsv41::engram_link(m, rec, tokens, pl.layer as u64, p.t, block?)?,
+            (manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD, None) => {
+                use keryx_verifiable_inference::opening::{CtrlOpening, MixState};
+                let (slot, lp) = mix_slot(m, &ctx, &pl)?;
+                let (states, bank, gf) = mix_leaves(m, &ctx, &pl)?;
+                let k = if pl.link == manifest::LINK_LOOP_CTRL { g.k / 2 } else { g.k };
+                let state = |l: Option<u32>| -> Option<MixState> {
+                    Some(match l {
+                        Some(l) => MixState::Leaf(leaf_bytes(rec, p.t, l, cap(p.t, l)?)),
+                        None => MixState::Embd { embd: row_opening(m, index, ctx.embd_entry as u64, tok(p.t)? as u64)?, norm: bytes_range(m, index, lp.embd_norm as u64, 0, 4 * k)? },
+                    })
+                };
+                let states = states.into_iter().map(state).collect::<Option<Vec<_>>>()?;
+                let which = match pl.link {
+                    manifest::LINK_MIX_ATTN | manifest::LINK_LOOP_CTRL => pl.src as u64,
+                    manifest::LINK_MIX_FFN => 3,
+                    _ => 4,
+                };
+                let (q_entry, q_row) = match (pl.link, which) {
+                    (manifest::LINK_MIX_HEAD, _) => (lp.out_query, 0),
+                    (manifest::LINK_LOOP_CTRL, 3) | (manifest::LINK_MIX_FFN, _) => (lp.ffn_query, 0),
+                    _ => (lp.attn_query, if lp.n_attn_query == 3 { which } else { 0 }),
+                };
+                let query = if q_entry == manifest::NONE { Default::default() } else { bytes_range(m, index, q_entry as u64, 4 * q_row * k, 4 * k)? };
+                let ctrl = if bank.is_empty() {
+                    None
+                } else {
+                    let bank = bank.into_iter().map(state).collect::<Option<Vec<_>>>()?;
+                    let msg_query = bytes_range(m, index, lp.msg_query as u64, 4 * which.min(3) * k, 4 * k)?;
+                    let (gain, forget) = match gf {
+                        Some((gl, fl)) => (leaf_bytes(rec, p.t, gl, cap(p.t, gl)?), leaf_bytes(rec, p.t, fl, cap(p.t, fl)?)),
+                        None => (Default::default(), Default::default()),
+                    };
+                    Some(Box::new(CtrlOpening { bank, msg_query, gain, forget }))
+                };
+                let norm = if pl.norm == manifest::NONE { Default::default() } else { norm_fragment(m, index, pl.norm as u64, block?)? };
+                let _ = slot;
+                LinkOpening::Mix { layer: m.entry_opening(ctx.layer_base as u64 + if pl.link == manifest::LINK_MIX_HEAD { pl.src } else { pl.layer } as u64), states, query, norm, ctrl }
             }
             (_, Some(l)) => LinkOpening::Norm { src: leaf_bytes(rec, p.t, *l, cap(p.t, *l)?), norm: norm_fragment(m, index, pl.norm as u64, block?)? },
             _ => return None,
@@ -1098,7 +1691,8 @@ pub fn chain_opening(
         x: cap(t, 0)?.to_vec(),
         x_path: b3_path(pos_leaves, 0),
         embd: row_opening(m, index, pctx.embd_entry as u64, ptok as u64)?,
-        norm: norm_fragment(m, index, pctx.norm_entry as u64, pblock)?,
+        norm: if pctx.norm_entry == manifest::NONE { Default::default() } else { norm_fragment(m, index, pctx.norm_entry as u64, pblock)? },
+        pre_norm: if pctx.pre_norm == manifest::NONE { Default::default() } else { bytes_range(m, index, pctx.pre_norm as u64, 0, 4 * m.entry(pctx.embd_entry as u64).k)? },
     };
 
     let r = &d.resid;
@@ -1108,17 +1702,156 @@ pub fn chain_opening(
     };
     let rtok = tok(r.t)?;
     let dst = cap(r.t, r.dst_leaf(np))?;
-    let src = match r.src_leaf(np) {
-        None => {
+    let looped_resid = match (r.looped, r.split) {
+        (None, Some(sp)) => {
+            let dim = m.entry(r.rank).m;
+            let off = r.c * B3_CHUNK as u64 / 4;
+            let n = (dim.checked_sub(off)?).min(B3_CHUNK as u64 / 4);
+            let src = match r.src_leaf(np) {
+                Some(l) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
+                None if r.site == 0 => {
+                    let (e, range) = row_opening(m, index, ctx.embd_entry as u64, rtok as u64)?;
+                    ResidSrc::Token(e, range)
+                }
+                None => ResidSrc::None,
+            };
+            let whole = |leaf: u32| -> Option<LeafBytes> { Some(leaf_bytes(rec, r.t, leaf, cap(r.t, leaf)?)) };
+            let add = match r.site {
+                0 => ResidAdd::Normed { y: whole(2 * r.rank as u32 + 1)?, norm: bytes_range(m, index, ll.post_attn as u64, 4 * off, 4 * n)? },
+                1 => {
+                    let moe = r.moe.as_ref()?;
+                    let n_used = ctx.n_used as u64;
+                    let per_slot = dim * 4 / B3_CHUNK as u64;
+                    let n_exp = m.entry(moe.router as u64).m;
+                    let down_leaf = 2 * moe.down_exps + 1;
+                    let down_y = cap(r.t, down_leaf)?;
+                    let router_leaf = chain::router_leaf(np, ctx.n_layers as u64, r.layer) as u32;
+                    let row = draw::point(seed, chain::RESID_POINT)[3] % n_exp;
+                    ResidAdd::SplitMoe(Box::new(SplitMoe {
+                        scores: whole(router_leaf)?,
+                        ids: expert_ids(down_y, n_used)?,
+                        slots: (0..n_used).map(|sl| leaf_chunk(rec, r.t, down_leaf, down_y, sl * per_slot + r.c)).collect::<Option<Vec<_>>>()?,
+                        router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
+                        resid: whole(chain::resid_leaf(np, r.layer, Resid::Attn) as u32)?,
+                        norm: bytes_range(m, index, moe.ffn_norm as u64, 0, 4 * dim)?,
+                        exp_scale: bytes_range(m, index, sp.exp_scale as u64, 0, 4 * n_exp)?,
+                    }))
+                }
+                _ => ResidAdd::SplitOut(Box::new(SplitOut {
+                    mlp: whole(2 * r.down as u32 + 1)?,
+                    moe: whole(r.moe_out)?,
+                    mlp_norm: bytes_range(m, index, sp.post_mlp as u64, 0, 4 * dim)?,
+                    moe_norm: bytes_range(m, index, sp.post_moe as u64, 0, 4 * dim)?,
+                    norm: bytes_range(m, index, ll.post_ffn as u64, 4 * off, 4 * n)?,
+                })),
+            };
+            Some((src, add))
+        }
+        (None, None) => None,
+        (Some(lp), _) => {
+            use keryx_verifiable_inference::opening::ConvTap;
+            let dim = m.entry(r.rank).m;
+            let src = match r.src_leaf(np) {
+                Some(l) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
+                None => ResidSrc::None,
+            };
+            let add = match r.conv_taps() {
+                Some((leaf, taps)) => {
+                    let taps = taps
+                        .map(|q| {
+                            Some(ConvTap {
+                                y: leaf_chunk(rec, q, leaf, cap(q, leaf)?, r.c)?,
+                                pos_path: if q == r.t { Vec::new() } else { b3_path(&rec.pos_roots, q as usize) },
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let conv = if r.site == 0 { lp.attn_conv } else { lp.ffn_conv };
+                    let off = r.c * B3_CHUNK as u64 / 4;
+                    let n = (dim.checked_sub(off)?).min(B3_CHUNK as u64 / 4);
+                    let cl = manifest::CONV_LEN as u64;
+                    ResidAdd::Conv { taps, weight: bytes_range(m, index, conv as u64, 4 * cl * off, 4 * cl * n)? }
+                }
+                None => {
+                    let moe = r.moe.as_ref()?;
+                    let n_used = ctx.n_used as u64;
+                    let per_slot = dim * 4 / B3_CHUNK as u64;
+                    let n_exp = m.entry(moe.router as u64).m;
+                    let down_leaf = 2 * moe.down_exps + 1;
+                    let down_y = cap(r.t, down_leaf)?;
+                    let router_leaf = chain::router_leaf(np, ctx.n_layers as u64, r.layer) as u32;
+                    let row = draw::point(seed, chain::RESID_POINT)[3] % n_exp;
+                    ResidAdd::LoopMoe(Box::new(HcMoe {
+                        scores: leaf_bytes(rec, r.t, router_leaf, cap(r.t, router_leaf)?),
+                        bias: match moe.probs_bias {
+                            manifest::NONE => Default::default(),
+                            b => bytes_range(m, index, b as u64, 0, 4 * n_exp)?,
+                        },
+                        ids: expert_ids(down_y, n_used)?,
+                        slots: (0..n_used).map(|sl| leaf_chunk(rec, r.t, down_leaf, down_y, sl * per_slot + r.c)).collect::<Option<Vec<_>>>()?,
+                        router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
+                        gate: m.entry_opening(moe.gate_exps as u64),
+                        x: leaf_bytes(rec, r.t, 2 * moe.gate_exps, cap(r.t, 2 * moe.gate_exps)?),
+                    }))
+                }
+            };
+            Some((src, add))
+        }
+    };
+    let per_stream = ResidDraw::per_stream(m.entry(r.rank).m);
+    let src = match (r.src_leaf(np), &looped_resid) {
+        (_, Some((src, _))) => src.clone(),
+        (None, None) => {
             let (e, range) = row_opening(m, index, ctx.embd_entry as u64, rtok as u64)?;
             ResidSrc::Token(e, range)
         }
-        Some(l) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
+        (Some(l), None) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
     };
     let y_leaf = 2 * r.rank as u32 + 1;
     let y = cap(r.t, y_leaf)?;
     let post = if r.kind == Resid::Attn { ll.post_attn } else { ll.post_ffn };
-    let add = if let Some(moe) = &r.moe {
+    let add = if let Some((_, add)) = looped_resid {
+        add
+    } else if let Some(hc) = &r.hc {
+        let n = hc.n_hc as u64;
+        let streams = match r.src_leaf(np) {
+            None => Vec::new(),
+            Some(l) => (1..n).map(|s| leaf_chunk(rec, r.t, l, cap(r.t, l)?, s * per_stream + r.c)).collect::<Option<Vec<_>>>()?,
+        };
+        let mixes = r.hc_mixes()?;
+        let base = if r.kind == Resid::Attn { hc.attn_base } else { hc.ffn_base };
+        let moe = match &r.moe {
+            None => None,
+            Some(moe) => {
+                let n_used = ctx.n_used as u64;
+                let dim = m.entry(r.rank).m;
+                let per_slot = dim * 4 / B3_CHUNK as u64;
+                let n_exp = m.entry(moe.router as u64).m;
+                let down_leaf = 2 * moe.down_exps + 1;
+                let down_y = cap(r.t, down_leaf)?;
+                let router_leaf = chain::router_leaf(np, ctx.n_layers as u64, r.layer) as u32;
+                let row = draw::point(seed, chain::RESID_POINT)[3] % n_exp;
+                Some(Box::new(HcMoe {
+                    scores: leaf_bytes(rec, r.t, router_leaf, cap(r.t, router_leaf)?),
+                    bias: match moe.probs_bias {
+                        manifest::NONE => Default::default(),
+                        b => bytes_range(m, index, b as u64, 0, 4 * n_exp)?,
+                    },
+                    ids: expert_ids(down_y, n_used)?,
+                    slots: (0..n_used).map(|sl| leaf_chunk(rec, r.t, down_leaf, down_y, sl * per_slot + r.c)).collect::<Option<Vec<_>>>()?,
+                    router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
+                    gate: m.entry_opening(moe.gate_exps as u64),
+                    x: leaf_bytes(rec, r.t, 2 * moe.gate_exps, cap(r.t, 2 * moe.gate_exps)?),
+                }))
+            }
+        };
+        ResidAdd::Hc(Box::new(HcAdd {
+            o: leaf_chunk(rec, r.t, y_leaf, y, r.c)?,
+            streams,
+            mixes: leaf_bytes(rec, r.t, mixes, cap(r.t, mixes)?),
+            base: bytes_range(m, index, base as u64, 0, 4 * (2 + n) * n)?,
+            moe,
+        }))
+    } else if let Some(moe) = &r.moe {
         let n_used = ctx.n_used as u64;
         let dim = m.entry(r.rank).m;
         let per_slot = dim * 4 / B3_CHUNK as u64;
@@ -1132,13 +1865,20 @@ pub fn chain_opening(
         let attn_leaf = chain::resid_leaf(np, r.layer, Resid::Attn) as u32;
         ResidAdd::Moe(Box::new(MoeAdd {
             scores: leaf_bytes(rec, r.t, router_leaf, cap(r.t, router_leaf)?),
-            bias: bytes_range(m, index, moe.probs_bias as u64, 0, 4 * n_exp)?,
+            bias: match moe.probs_bias {
+                manifest::NONE => Default::default(),
+                b => bytes_range(m, index, b as u64, 0, 4 * n_exp)?,
+            },
             ids: expert_ids(down_y, n_used)?,
             slots,
             shexp: leaf_chunk(rec, r.t, y_leaf, y, r.c)?,
-            router_row: bytes_range(m, index, moe.router as u64, row * 4 * dim, 4 * dim)?,
+            router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
             resid: leaf_bytes(rec, r.t, attn_leaf, cap(r.t, attn_leaf)?),
             norm: bytes_range(m, index, moe.ffn_norm as u64, 0, 4 * dim)?,
+            shexp_gate: match moe.shexp_gate {
+                manifest::NONE => None,
+                g => Some(bytes_range(m, index, g as u64, 0, 4 * dim)?),
+            },
         }))
     } else if post == manifest::NONE {
         ResidAdd::Chunk(leaf_chunk(rec, r.t, y_leaf, y, r.c)?)
@@ -1155,7 +1895,7 @@ pub fn chain_opening(
         meta_path: b3_path(rpos, rec.n_leaves - 1),
         layer: m.entry_opening(ctx.layer_base as u64 + r.layer),
         product: m.entry_opening(r.rank),
-        dst: leaf_chunk(rec, r.t, r.dst_leaf(np), dst, r.c)?,
+        dst: leaf_chunk(rec, r.t, r.dst_leaf(np), dst, if r.hc.is_some() { r.dst_chunk(per_stream) } else { r.c })?,
         src,
         add,
     };
@@ -1164,11 +1904,16 @@ pub fn chain_opening(
     let (pe, per) = (m.entry(r.rank), (B3_CHUNK / 4) as u64);
     let lo = r.c * per;
     let row = lo + (dr[3] >> 32) % per.min(pe.m.checked_sub(lo).filter(|&n| n > 0)?);
-    let feed = FeedRow {
-        x: cap(r.t, 2 * r.rank as u32)?.to_vec(),
-        x_path: b3_path(rpos, 2 * r.rank as usize),
-        row: row_opening(m, index, r.rank, row)?.1,
-        bias: if pe.bias == manifest::NONE { None } else { Some(bytes_range(m, index, pe.bias as u64, row * 4, 4)?) },
+    // a looped slot feeds its residual from the output projection on the attention site only
+    let feed = if (r.looped.is_some() || r.split.is_some()) && r.site != 0 {
+        FeedRow::default()
+    } else {
+        FeedRow {
+            x: cap(r.t, 2 * r.rank as u32)?.to_vec(),
+            x_path: b3_path(rpos, 2 * r.rank as usize),
+            row: row_opening(m, index, r.rank, row)?.1,
+            bias: if pe.bias == manifest::NONE { None } else { Some(bytes_range(m, index, pe.bias as u64, row * 4, 4)?) },
+        }
     };
     let expert = match &r.moe {
         Some(moe) => {
@@ -1185,6 +1930,13 @@ pub fn chain_opening(
                 row: range_proof(index, first, last)?,
             })
         }
+        // the dense half of a split layer: one row of its down product
+        None if r.split.is_some() && r.site == 2 => Some(ExpertRow {
+            entry: m.entry_opening(r.down),
+            x: cap(r.t, 2 * r.down as u32)?.to_vec(),
+            x_path: b3_path(rpos, 2 * r.down as usize),
+            row: row_opening(m, index, r.down, row)?.1,
+        }),
         None => None,
     };
     let n = points.len();
@@ -1240,9 +1992,123 @@ pub fn opening_signature_message(body: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// A position of the tier-5 attention manifest holds its selection leaves before the meta
+    /// leaf, as many as the engine writes.
+    #[test]
+    fn selection_leaves_count_in_the_position_shape() {
+        let m = TierManifest::for_attn(10).unwrap();
+        let c = m.chain.unwrap();
+        assert_eq!(c.n_sel, 11);
+        assert_eq!(m.n_leaves(), 1683);
+        assert_eq!(m.n_leaves() as u64, chain::n_pos_leaves(m.n_products as u64, c.n_layers as u64, chain::n_router(&c)) + c.n_sel as u64);
+    }
+
+    /// The sequence streams of a deepseek41 manifest (`VI_DSV41_MANIFEST`): a key-only window per
+    /// layer and one compressed row stream per source layer, as many as the node lays out.
+    #[test]
+    #[ignore]
+    fn dsv41_sequence_layers() {
+        let bytes: &'static [u8] = Box::leak(std::fs::read(std::env::var("VI_DSV41_MANIFEST").unwrap()).unwrap().into_boxed_slice());
+        let m = TierManifest::parse(bytes).unwrap();
+        let rows = m.seq_layers();
+        let window: Vec<_> = rows.iter().filter(|r| r[1] == 2).collect();
+        let comp: Vec<_> = rows.iter().filter(|r| r[1] == 5).collect();
+        assert_eq!((window.len(), comp.len(), rows.len()), (40, 4, 44));
+        assert!(window.iter().all(|r| r[3] == 1 && r[4] == 512));
+        assert_eq!(comp.iter().map(|r| (r[0], r[2], r[4])).collect::<Vec<_>>(), vec![(2, 0, 640), (8, 1, 640), (14, 2, 640), (20, 3, 640)]);
+        let layout = keryx_verifiable_inference::seq::SeqLayout { n_attn: 40, n_recur: 0, heads: 1, n_comp: 4 };
+        assert_eq!(layout.n_leaves(), 124);
+    }
+
+    /// Stage-2 openings of a trace over hyper-connection layers verify as the node checks them.
+    #[test]
+    fn hyper_connection_openings_verify() {
+        hyper_connection_openings(false);
+    }
+
+    /// The same over single-pass mixes, each half reading the pre of the mix before it.
+    #[test]
+    fn single_pass_hyper_connection_openings_verify() {
+        hyper_connection_openings(true);
+    }
+
+    fn hyper_connection_openings(lag: bool) {
+        use keryx_verifiable_inference::hckit::{Faults, HcTier};
+        let tier = HcTier::with_lag(lag);
+        let offset = 2u32;
+        let request: Hash = std::array::from_fn(|i| (i * 29 + 11) as u8);
+        let mut toks: Vec<u32> = vec![5, 42];
+        toks.extend(request.iter().map(|&b| b as u32));
+        toks.extend([7, 9, 13]);
+        let n = toks.len() as u32;
+        let trace = tier.trace(&toks, n, Faults::default());
+        let mut file = b"KXMANIF2".to_vec();
+        file.extend((tier.entries.len() as u32).to_le_bytes());
+        file.extend((tier.tier().n_products as u32).to_le_bytes());
+        for (_, b) in &tier.entries {
+            file.extend_from_slice(b);
+        }
+        let ctx = tier.chain_ctx();
+        let m = TierManifest { chain: Some(ctx), ..TierManifest::parse(&file).expect("kit manifest") };
+        assert_eq!(m.m_t, tier.m_t);
+        let index = crate::pom::index_from_ram(tier.weights.clone());
+        assert_eq!(index.r_t, tier.r_t);
+        let pctx = tier.prefix_ctx(offset);
+        let tokens: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        let leaves: Vec<Hash> = trace.positions.iter().flat_map(|p| p.hashes.clone()).collect();
+        let rec = TraceRecord::new_chain(&m, n, trace.ubatch(), leaves, &tokens).expect("kit record");
+        assert_eq!(rec.trace_root, trace.trace_root);
+        let caps: Captures = trace
+            .positions
+            .iter()
+            .enumerate()
+            .flat_map(|(t, p)| p.leaves.iter().enumerate().map(move |(l, b)| ((t as u32, l as u32), b.clone())))
+            .collect();
+        let mut links = std::collections::BTreeMap::<String, u32>::new();
+        for s in 0..64u32 {
+            let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
+            let d = draw_chain(&m, &pctx, &rec, &seed).expect("draw");
+            let (o, r) = chain_opening(&m, &pctx, &rec, &tokens, &seed, &request, [0; 32], &d, &caps, &index).unwrap_or_else(|| panic!("seed {s}: no opening"));
+            for l in &o.links {
+                let k = match &l.1 {
+                    LinkOpening::HcIn { src: HcSource::Token(_), .. } => "in-token",
+                    LinkOpening::HcIn { .. } => "in",
+                    LinkOpening::HcPre { src: HcSource::Token(_), .. } => "pre-token",
+                    LinkOpening::HcPre { .. } => "pre",
+                    _ => "other",
+                };
+                *links.entry(k.into()).or_default() += 1;
+            }
+            *links.entry(format!("resid-{:?}-{}", d.resid.kind, d.resid.layer)).or_default() += 1;
+            verify_chain_opening(&tier.tier(), &ctx, &pctx, &rec, &seed, &request, &o.encode(), &r.encode()).unwrap_or_else(|e| panic!("seed {s}: {e}"));
+        }
+        assert!(["in-token", "in", "pre-token", "pre"].iter().all(|k| links.contains_key(*k)), "{links:?}");
+        assert!(links.keys().filter(|k| k.starts_with("resid")).count() >= 3, "{links:?}");
+
+        // A transposed stream mix is caught by the residual points the miner opens.
+        let bad = tier.trace(&toks, n, Faults { transposed_comb: true, ..Faults::default() });
+        let leaves: Vec<Hash> = bad.positions.iter().flat_map(|p| p.hashes.clone()).collect();
+        let rec = TraceRecord::new_chain(&m, n, bad.ubatch(), leaves, &tokens).expect("kit record");
+        let caps: Captures = bad
+            .positions
+            .iter()
+            .enumerate()
+            .flat_map(|(t, p)| p.leaves.iter().enumerate().map(move |(l, b)| ((t as u32, l as u32), b.clone())))
+            .collect();
+        let refused = (0..64u32)
+            .filter(|s| {
+                let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
+                let d = draw_chain(&m, &pctx, &rec, &seed).unwrap();
+                let (o, r) = chain_opening(&m, &pctx, &rec, &tokens, &seed, &request, [0; 32], &d, &caps, &index).unwrap();
+                verify_chain_opening(&tier.tier(), &ctx, &pctx, &rec, &seed, &request, &o.encode(), &r.encode()).is_err_and(|e| e.starts_with("residual"))
+            })
+            .count();
+        assert!(refused > 16, "{refused}");
+    }
+
     #[test]
     fn deadlines_chain_behind_the_open_audits_of_the_key() {
-        let work = service_work_daa(0, 0, 4_096);
+        let work = service_work_daa(0, 0, 4_096, 0);
         assert_eq!(chained_deadline(5_000, &[], 100, work), 5_000);
         assert_eq!(chained_deadline(5_000, &[90], 100, work), 5_000, "a closed or missed audit no longer counts");
         assert_eq!(chained_deadline(5_000, &[4_000], 100, work), 4_000 + OPEN_AUDIT_WORK_PASSES * work);
@@ -1279,7 +2145,7 @@ mod tests {
     fn every_drawable_site_of_the_attention_manifests_is_supported() {
         use keryx_verifiable_inference::support::check_manifest;
         let entries = |m: &TierManifest| m.entries.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>();
-        for tier in 0..5u8 {
+        for tier in 0..SLOTS as u8 {
             let m = TierManifest::for_attn(tier).unwrap();
             check_manifest(&entries(&m), &m.chain.unwrap(), 131_072).unwrap_or_else(|e| panic!("tier {tier}: {e}"));
         }
@@ -1314,6 +2180,179 @@ mod tests {
             assert_eq!(m.seq_interval(), if c.n_recur > 0 { 32 } else { DEFAULT_INTERVAL });
         }
     }
+    #[test]
+    fn h18_slots_match_the_node() {
+        use crate::models::{GLIDE_9B, H18_LINEUP, KEV_4B, QWEN3_5_9B_ABLITERATED};
+        assert_eq!(slot(&GLIDE_9B.model_id, 1), Some(5));
+        assert_eq!(slot(&KEV_4B.model_id, 0), Some(6));
+        assert_eq!(slot(&QWEN3_5_9B_ABLITERATED.model_id, 0), Some(0));
+        assert_eq!(slot(&QWEN3_5_9B_ABLITERATED.model_id, 5), None);
+        for (t, m) in H18_LINEUP.iter().enumerate() {
+            assert_eq!(slot(&m.model_id, t as u8).is_some(), t <= 7, "tier {t}");
+        }
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(5).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("e29254c3e05d3d8c787c44a85068abcebf5f8cf6d0b33d502c63533091269416", 251, 249));
+        let c = TierManifest::for_chain(5).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("720302d1f880fcee19769a49e17dadd9e25f79c251eec5f9017e769fea447b8b", 347, 249));
+        let a = TierManifest::for_attn(5).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("8d1ad34370b2754bc1142d6b6082e8434faa6419d8c82969d79eb611984cd4b0", 459, 249));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_attn, ac.n_recur, ac.seq_heads), (32, 315, 249, true, 8, 24, 32));
+        let (_, pctx) = chain_ctx(5).unwrap();
+        assert_eq!((c.entries[pctx.embd_entry as usize].0.role, c.entries[pctx.norm_entry as usize].0.role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        assert_eq!(c.entries[c.chain.unwrap().layer_base as usize].0.role, manifest::ROLE_LAYER);
+        let pre = prefix_ctx(5).unwrap();
+        assert_eq!((p.entry(pre.embd_entry as u64).role, p.entry(pre.norm_entry as u64).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        assert_eq!((pre.offset, pre.eps, pre.table), (6, 9.999999974752427e-07, prefix_ctx(0).unwrap().table));
+        let d = decision_ctx(5).unwrap();
+        let head = c.entry(d.head_rank as u64);
+        assert_eq!((head.role, head.m, head.n_exp, head.glu_form), (manifest::ROLE_OUTPUT, 248_320, 1, manifest::FORM_NONE));
+        assert_eq!((d.pointer_tok, d.labels.len(), d.labels[0], d.labels[25]), (271, 255, 32, 57));
+        assert!(d.labels.iter().all(|&l| (l as u64) < head.m));
+    }
+
+    #[test]
+    fn h18_tier_4_matches_the_node() {
+        use crate::models::QWEN3_8_27B_TURBO;
+        assert_eq!(slot(&QWEN3_8_27B_TURBO.model_id, 4), Some(9));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(9).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("c1d39ae1339ff9bc90e17e6de00dc96fd5ba38a7b5b9dfa1d28daca3805124b7", 498, 496));
+        let c = TierManifest::for_chain(9).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("c9b975564b63a6bcfe2ad96b1979d127f970053af4de12d168dd166828794b63", 690, 496));
+        let a = TierManifest::for_attn(9).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("9ab97ce86a75e9a7928a65210c220c19266af2518ec252e60b08335adb2f7cc2", 914, 496));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_attn, ac.n_recur, ac.seq_heads), (64, 626, 496, true, 16, 48, 48));
+        let pre = prefix_ctx(9).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (6, 496, 497, prefix_ctx(0).unwrap().table));
+        assert_eq!((p.entry(496).role, p.entry(497).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+    }
+
+    #[test]
+    fn h18_tier_7_matches_the_node() {
+        use crate::models::DEEPSEEK_V4_1_FLASH;
+        assert_eq!(slot(&DEEPSEEK_V4_1_FLASH.model_id, 7), Some(11));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(11).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("5d6dbd559b8ebec66eddf5f27e0960b4f1635bc66737f387dc9c603ac0929cc1", 548, 546));
+        let a = TierManifest::for_attn(11).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("e89697a3a85086d49085d8204378a1c02a479a862697270c32cf40ad78b00e98", 962, 546));
+        let c = a.chain.unwrap();
+        assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
+        assert_eq!(a.n_leaves(), 1224);
+        let pre = prefix_ctx(11).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.table[0]), (5, 546, 191));
+    }
+
+    #[test]
+    fn h18_tier_5_matches_the_node() {
+        use crate::models::LING_3_2_AIR;
+        assert_eq!(slot(&LING_3_2_AIR.model_id, 5), Some(12));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(12).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("96367dda94545e09f25a2601691b9e978718a7b3dc01ef8f3af782573bce1ea9", 571, 534));
+        let c = TierManifest::for_chain(12).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("81a0143c03c736707a895b2f8f2ec24e170e4dd40936e636f8306c292c09e833", 777, 534));
+        let a = TierManifest::for_attn(12).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("1c3942166b7c729a24b3100b9c8a16120ce6599775c5f58431f220b79244a01f", 994, 534));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_used, ac.n_attn, ac.n_recur, ac.seq_heads), (42, 735, 569, true, 8, 7, 35, 32));
+        let pre = prefix_ctx(12).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (6, 569, 570, prefix_ctx(0).unwrap().table));
+        assert_eq!((p.entry(569).role, p.entry(570).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        let layers: Vec<_> = a.entries.iter().filter_map(|(e, _)| match e.chain { manifest::Chain::Layer(l) => Some(l), _ => None }).collect();
+        assert!(layers.iter().filter_map(|l| l.recur).all(|r| r.kind == manifest::RECUR_KDA_BOUNDED_POS));
+        assert!(layers.iter().filter_map(|l| l.attn).all(|at| at.n_rot == 64 && at.mla_rank == 512));
+        assert!(layers.iter().filter_map(|l| l.moe).all(|m| manifest::gating_groups(m.gating) == (8, 4)));
+        assert!(decision_ctx(12).is_none());
+    }
+
+    #[test]
+    fn h18_tier_6_matches_the_node() {
+        use crate::models::GLM_5_3_FLASH;
+        assert_eq!(slot(&GLM_5_3_FLASH.model_id, 6), Some(10));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(10).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("c85f9f00c1ad0bb3ce6520a505edef75bb2494f3cf3f3ced43a3827bdba177c2", 804, 768));
+        let c = TierManifest::for_chain(10).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("e28698361ce88e4c42734df8aba442bd1c26ca1dfe26091701cf16697c7417f7", 1124, 768));
+        let a = TierManifest::for_attn(10).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("f6b1d9b21fa5994a3152e651972402f735209b7be9bd0e3d9ac971c86af7a273", 1372, 768));
+        let dsa: Vec<_> = a.entries.iter().filter_map(|(e, _)| match e.chain { manifest::Chain::Layer(l) => l.dsa, _ => None }).collect();
+        assert!(dsa.len() == 11 && dsa.iter().all(|d| d.tail == 1));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.n_attn, ac.n_recur, ac.seq_heads, ac.n_sel), (45, 1079, 802, 11, 34, 64, 11));
+        assert_eq!(c.chain.unwrap().n_sel, 0);
+        let pre = prefix_ctx(10).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (13, 802, manifest::NONE, prefix_ctx(0).unwrap().table));
+        assert_eq!(c.entry(802).role, manifest::ROLE_EMBD);
+        assert!(decision_ctx(10).is_none());
+    }
+
+    #[test]
+    fn h18_tier_2_matches_the_node() {
+        use crate::models::GEMMA_4_26B_A4B;
+        assert_eq!(slot(&GEMMA_4_26B_A4B.model_id, 2), Some(8));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(8).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("2c26c42de0d2ee50e165c866ba2743bc257bb4cfade32fbb2653460e14770939", 268, 266));
+        let c = TierManifest::for_chain(8).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("31f0759e0ad1c413dfc74477dc7ff1bd97b5080bad7fad80035ee8bcda717a02", 598, 266));
+        let a = TierManifest::for_attn(8).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("ba8d487d2e8370c6fb682ecccfaac4fee8051b000e7151f49f2f4656bc5fcd71", 659, 266));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_used, ac.n_attn, ac.n_recur, ac.seq_heads, ac.n_moe_out), (30, 568, 266, true, 8, 30, 0, 8, 30));
+        let pre = prefix_ctx(8).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (7, 266, 267, prefix_ctx(2).unwrap().table));
+        assert_eq!((p.entry(266).role, p.entry(267).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        let split = a.entries.iter().filter(|(e, _)| matches!(e.chain, Chain::Layer(ll) if ll.split.is_some() && ll.moe.is_some_and(|m| m.gating == manifest::GATING_SOFTMAX_UNIT))).count();
+        assert_eq!(split, 30);
+        assert!(decision_ctx(8).is_none());
+    }
+
+    #[test]
+    fn h18_tier_3_matches_the_node() {
+        use crate::models::INKLING_2_MINI;
+        assert_eq!(slot(&INKLING_2_MINI.model_id, 3), Some(7));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(7).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("447512a649231f4a40dd35d4754e85a2d6aa4b968eefb2fecb2f1d7c1707bb75", 739, 737));
+        let c = TierManifest::for_chain(7).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("c657375ad048875fbeac884a5c6b38063c1a8cec6f32701cb6c05227cd440f48", 1120, 737));
+        let a = TierManifest::for_attn(7).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("c657375ad048875fbeac884a5c6b38063c1a8cec6f32701cb6c05227cd440f48", 1120, 737));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_attn, ac.n_recur, ac.seq_heads, ac.n_moe_out), (48, 1072, 737, false, 48, 0, 8, 48));
+        let pre = prefix_ctx(7).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.embd_scale, pre.table), (5, 737, 739, 1.0, prefix_ctx(0).unwrap().table));
+        assert_eq!((a.entry(737).role, a.entry(739).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        assert_eq!(a.seq_layers().len(), 48);
+        assert!(decision_ctx(7).is_none());
+    }
+
+    #[test]
+    fn the_decision_slot_matches_the_node() {
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(6).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("030af32e77ff5f9e8d1e37337c27ef89265a50b815de473be7b29ec12d26a3b5", 252, 249));
+        let c = TierManifest::for_chain(6).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), ("b4b736b109d91eae13005dd9ffaee71d1cfbb65c2d36b913b42f4565cdbb0b32", 348, 249));
+        let a = TierManifest::for_attn(6).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("f440b69dc8a09fdc3245db51578f1da6b19a453de185bf22700c2aa15c09933a", 460, 249));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.embd_entry, ac.trim_last, ac.n_attn, ac.n_recur, ac.seq_heads), (32, 316, 250, false, 8, 24, 32));
+        let pre = prefix_ctx(6).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.norm_entry, pre.table), (1, 250, 251, prefix_ctx(0).unwrap().table));
+        assert_eq!((p.entry(250).role, p.entry(251).role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+        let (_, cp) = chain_ctx(6).unwrap();
+        assert_eq!((cp.offset, cp.embd_entry, cp.norm_entry), (1, 250, 251));
+        let d = decision_ctx(6).unwrap();
+        let head = c.entry(d.head_rank as u64);
+        assert_eq!((head.role, head.m, head.n_exp, head.glu_form), (manifest::ROLE_PRODUCT, 512, 1, manifest::FORM_NONE));
+    }
+
     use keryx_verifiable_inference::merkle::{rt_range_proof, rt_verify_range};
     use keryx_verifiable_inference::verify::{verify_point, ResponseCtx, TierCtx};
 
@@ -1382,7 +2421,7 @@ mod tests {
             assert!(legacy.entries.iter().all(|(e, _)| e.role != manifest::ROLE_EMBD && e.role != manifest::ROLE_NORM));
         }
         assert!(TierManifest::for_tier(4).is_none());
-        assert!(TierManifest::for_tier(9).is_none());
+        assert!(TierManifest::for_tier(SLOTS as u8).is_none());
         assert!(prefix_ctx(4).is_none());
     }
 
@@ -1631,6 +2670,7 @@ mod tests {
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
         let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_tier(tier).expect("audited tier");
         let index = WeightIndex::build_from_gguf(&gguf, spec.model_id).unwrap();
 

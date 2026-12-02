@@ -23,12 +23,16 @@ pub struct PrefixCtx {
     pub offset: u32,
     /// Manifest index of the embedding table entry.
     pub embd_entry: u32,
-    /// Manifest index of the layer-0 input norm entry.
+    /// Manifest index of the layer-0 input norm entry; `NONE` = unit weights, the input being the
+    /// embedding repeated over the product's width (hyper-connection streams).
     pub norm_entry: u32,
     /// RMS norm epsilon.
     pub eps: f64,
     /// Factor applied to the embedding before the norm.
     pub embd_scale: f64,
+    /// Norm-role entry of a norm applied to the whole embedding before the layer-0 input norm;
+    /// `NONE` = none.
+    pub pre_norm: u32,
 }
 
 /// Whether a prompt of `n_prompt` positions holds the whole prefix.
@@ -63,7 +67,7 @@ pub fn deviation(x: &[u8], layout: u8, v: &[f64]) -> Option<f64> {
     let mut worst = 0f64;
     for (b, (d, q)) in blocks.iter().enumerate() {
         let vals = &v[b * 32..((b + 1) * 32).min(v.len())];
-        if !d.is_finite() || !q8::canonical(*d, q) || vals.iter().any(|a| !a.is_finite()) {
+        if !d.is_finite() || !q8::canonical_at(&blocks, layout, b) || vals.iter().any(|a| !a.is_finite()) {
             return None;
         }
         if *d == 0.0 {
@@ -115,12 +119,28 @@ pub(crate) fn verify_prefix_point_at(
         return Err(Fail::Manifest);
     }
     let embd = open_entry(tier, &p.embd.0, ctx.embd_entry as u64)?;
-    let norm = open_entry(tier, &p.norm.0, ctx.norm_entry as u64)?;
-    if embd.role != manifest::ROLE_EMBD || norm.role != manifest::ROLE_NORM || norm.wtype != 0 {
+    if embd.role != manifest::ROLE_EMBD || embd.n_exp != 1 || embd.k == 0 {
         return Err(Fail::Manifest);
     }
-    if embd.k != first.k || norm.k != first.k || embd.n_exp != 1 || norm.n_exp != 1 {
-        return Err(Fail::Manifest);
+    let norm = match ctx.norm_entry {
+        manifest::NONE => None,
+        i => Some(open_entry(tier, &p.norm.0, i as u64)?),
+    };
+    let pre = match ctx.pre_norm {
+        manifest::NONE if p.pre_norm == Default::default() => None,
+        manifest::NONE => return Err(Fail::Shape),
+        i => {
+            let e = open_entry(tier, &p.pre_norm.0, i as u64)?;
+            if e.role != manifest::ROLE_NORM || e.wtype != 0 || e.k != embd.k || e.m != 1 || ctx.embd_scale != 1.0 {
+                return Err(Fail::Manifest);
+            }
+            Some(open_bytes(tier, &e, &p.pre_norm.1, 0, 4 * e.k)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>())
+        }
+    };
+    match &norm {
+        Some(n) if n.role != manifest::ROLE_NORM || n.wtype != 0 || n.k != first.k || n.n_exp != 1 || embd.k != first.k => return Err(Fail::Manifest),
+        None if !first.k.is_multiple_of(embd.k) => return Err(Fail::Manifest),
+        _ => {}
     }
 
     let shape = shape_for(tok);
@@ -142,15 +162,23 @@ pub(crate) fn verify_prefix_point_at(
 
     let k = first.k as usize;
     let row = open_row(tier, &embd, &p.embd.1, tok as u64)?;
-    let e = quant::dequant_row(embd.wtype, &row, k).ok_or(Fail::Unsupported)?;
+    let one = quant::dequant_row(embd.wtype, &row, embd.k as usize).ok_or(Fail::Unsupported)?;
+    // the pre-norm turns the embedding into the layer-0 input before its own norm
+    let one: Vec<f32> = match &pre {
+        Some(w) => crate::chain::rms_norm(&one, w, ctx.eps).iter().map(|&v| v as f32).collect(),
+        None => one,
+    };
+    let e: Vec<f32> = one.iter().copied().cycle().take(k).collect();
     let (b0, nb) = if fragment {
         crate::chain::norm_fragment(crate::chain::link_block(seed, PREFIX_POINT, &p.x, layout, k as u64).ok_or(Fail::Shape)?, k as u64)
     } else {
         (0, (k as u64).div_ceil(32))
     };
     let (lo, len) = (b0 * 32, (nb * 32).min(k as u64 - b0 * 32));
-    let w_bytes = open_bytes(tier, &norm, &p.norm.1, 4 * lo, 4 * len)?;
-    let w: Vec<f32> = w_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<f32> = match &norm {
+        Some(n) => open_bytes(tier, n, &p.norm.1, 4 * lo, 4 * len)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        None => vec![1.0; len as usize],
+    };
     let dev = if fragment {
         let s = crate::chain::rms_scaled(&e, ctx.eps, ctx.embd_scale);
         let v: Vec<f64> = s[lo as usize..(lo + len) as usize].iter().zip(&w).map(|(a, &b)| a * b as f64).collect();
@@ -185,7 +213,7 @@ mod tests {
         for (b, id) in table.iter_mut().enumerate() {
             *id = 1000 + b as u32;
         }
-        let ctx = PrefixCtx { table, offset: 6, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0 };
+        let ctx = PrefixCtx { table, offset: 6, embd_entry: 1, norm_entry: 2, eps: 1e-6, embd_scale: 1.0, pre_norm: crate::manifest::NONE };
         let mut txid = [0u8; 32];
         txid[3] = 0x41;
         assert_eq!(expected_token(&ctx, &txid, 9), Some(1000 + 0x41));

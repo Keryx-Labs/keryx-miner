@@ -23,28 +23,63 @@ pub fn root_lse_tol(m: f64) -> f64 {
     LSE_ROOT_TOL + m.abs().min(176.0) / 4096.0
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 thread_local! {
     static TEST_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(BLOCK_BUDGET) };
 }
 
 /// Sets the phase budget of the calling test thread.
-#[cfg(test)]
-pub(crate) fn set_test_budget(b: usize) {
+#[cfg(any(test, feature = "testkit"))]
+pub fn set_test_budget(b: usize) {
     TEST_BUDGET.with(|c| c.set(b));
 }
 
 fn budget() -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     return TEST_BUDGET.with(|c| c.get());
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "testkit")))]
     BLOCK_BUDGET
 }
 
 /// Positions per leaf and children per node for cache rows of `row_bytes` per position and
 /// partials of `partial_bytes`; `None` when a phase cannot hold two partials or one row.
 pub fn block_params(row_bytes: usize, partial_bytes: usize) -> Option<(u64, u64)> {
-    let budget = budget();
+    block_params_in(row_bytes, partial_bytes, budget())
+}
+
+/// Phase budget of a relative-attention layer, whose openings also carry its relative fields.
+pub const REL_BLOCK_BUDGET: usize = 48 * 1024;
+
+/// [`block_params`] of an attention layer; `rel` = the layer has relative-position fields.
+pub fn layer_block_params(row_bytes: usize, partial_bytes: usize, rel: bool) -> Option<(u64, u64)> {
+    block_params_in(row_bytes, partial_bytes, if rel { budget().min(REL_BLOCK_BUDGET) } else { budget() })
+}
+
+/// Output row length past which the output phase gives its bytes back from the phase budget.
+pub const OUT_ALLOWANCE: usize = 24 * 1024;
+
+/// Bytes of the output row of an attention layer whose output projection reads `out_k` values.
+pub const fn out_row_len(out_k: usize) -> usize {
+    out_k / 32 * 36
+}
+
+fn out_budget(budget: usize, out_k: usize) -> usize {
+    let out = out_row_len(out_k);
+    if out > OUT_ALLOWANCE { budget.saturating_sub(out) } else { budget }
+}
+
+/// [`layer_block_params`] of a layer whose output projection reads `out_k` values.
+pub fn layer_block_params_out(row_bytes: usize, partial_bytes: usize, rel: bool, out_k: usize) -> Option<(u64, u64)> {
+    let b = if rel { budget().min(REL_BLOCK_BUDGET) } else { budget() };
+    block_params_in(row_bytes, partial_bytes, out_budget(b, out_k))
+}
+
+/// [`block_params`] of a layer whose output projection reads `out_k` values.
+pub fn block_params_out(row_bytes: usize, partial_bytes: usize, out_k: usize) -> Option<(u64, u64)> {
+    block_params_in(row_bytes, partial_bytes, out_budget(budget(), out_k))
+}
+
+fn block_params_in(row_bytes: usize, partial_bytes: usize, budget: usize) -> Option<(u64, u64)> {
     let fit = |unit: usize| {
         let mut n = 1usize;
         while 2 * n * unit <= budget {
@@ -155,6 +190,48 @@ impl BlockTree {
         let (a, z) = self.leaf_range(path)?;
         let s = self.leaves_per_node(path.len() as u32 + 1);
         Some((a..z).step_by(s as usize).map(|x| self.positions(x, z.min(x + s))).collect())
+    }
+}
+
+/// A block tree whose nodes keep only the children holding an attended position; `keep[p - lo]`
+/// tells whether position `p` is attended. Paths index the kept children.
+#[derive(Clone, Copy, Debug)]
+pub struct PrunedTree<'a> {
+    pub tree: BlockTree,
+    pub keep: &'a [bool],
+}
+
+impl PrunedTree<'_> {
+    fn kept(&self, (p0, p1): (u64, u64)) -> bool {
+        (p0..p1).any(|p| self.keep.get((p - self.tree.lo) as usize).copied().unwrap_or(false))
+    }
+
+    fn raw_path(&self, path: &[u64]) -> Option<Vec<u64>> {
+        let mut raw = Vec::with_capacity(path.len());
+        for &i in path {
+            let (j, _) = self.tree.children(&raw)?.into_iter().enumerate().filter(|(_, r)| self.kept(*r)).nth(i as usize)?;
+            raw.push(j as u64);
+        }
+        Some(raw)
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.tree.depth()
+    }
+
+    /// Positions of the node reached by `path` over kept children.
+    pub fn node(&self, path: &[u64]) -> Option<(u64, u64)> {
+        self.tree.node(&self.raw_path(path)?)
+    }
+
+    /// Positions of each kept child of the node reached by `path`; `None` for a leaf.
+    pub fn children(&self, path: &[u64]) -> Option<Vec<(u64, u64)>> {
+        Some(self.tree.children(&self.raw_path(path)?)?.into_iter().filter(|r| self.kept(*r)).collect())
+    }
+
+    /// Whether position `p` is attended.
+    pub fn attended(&self, p: u64) -> bool {
+        p >= self.tree.lo && self.keep.get((p - self.tree.lo) as usize).copied().unwrap_or(false)
     }
 }
 
@@ -345,6 +422,32 @@ pub fn children_partials(arith: Arith, q: &[f64], scale: f64, keys: &[Vec<f32>],
             partial(arith, q, scale, keys.get(r.clone())?, values.get(r)?)
         })
         .collect()
+}
+
+/// Partials of the kept children of `path` over their attended positions; `keys[p - lo]` is the
+/// key of position `p`.
+#[allow(clippy::too_many_arguments)]
+pub fn pruned_partials(arith: Arith, q: &[f64], scale: f64, keys: &[Vec<f32>], values: &[Vec<f32>], lo: u64, tree: &PrunedTree, path: &[u64]) -> Option<Vec<Partial>> {
+    tree.children(path)?
+        .into_iter()
+        .map(|(p0, p1)| {
+            let at: Vec<usize> = (p0..p1).filter(|&p| tree.attended(p)).map(|p| p.checked_sub(lo).map(|i| i as usize)).collect::<Option<_>>()?;
+            let ks = at.iter().map(|&i| keys.get(i).cloned()).collect::<Option<Vec<_>>>()?;
+            let vs = at.iter().map(|&i| values.get(i).cloned()).collect::<Option<Vec<_>>>()?;
+            partial(arith, q, scale, &ks, &vs)
+        })
+        .collect()
+}
+
+/// Encoded partials of the kept children of `path` under the first rounding whose decoded
+/// partials pass `check`.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_pruned_partials(q: &[f64], scale: f64, keys: &[Vec<f32>], values: &[Vec<f32>], lo: u64, tree: &PrunedTree, path: &[u64], check: impl Fn(&[Partial]) -> bool) -> Option<Vec<u8>> {
+    let d = values.first()?.len();
+    ARITHS.iter().find_map(|&a| {
+        let enc = encode_partials(&pruned_partials(a, q, scale, keys, values, lo, tree, path)?);
+        decode_partials(&enc, d).is_some_and(|p| check(&p)).then_some(enc)
+    })
 }
 
 /// Encoded partials of the children of `path` under the first rounding whose decoded partials

@@ -30,6 +30,7 @@ type CtxAcquireFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type TensorDeviceFn = unsafe extern "C" fn(*mut c_void, usize) -> c_int;
 type CanonBlobFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> usize;
 type WantCanonFn = unsafe extern "C" fn(c_int);
+type FullLastFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type ProbeDeviceFn = unsafe extern "C" fn(c_int) -> c_int;
 type GenTracedFn = unsafe extern "C" fn(
     *mut c_void,
@@ -51,6 +52,9 @@ type GenTracedFn = unsafe extern "C" fn(
 type TraceConfigureFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
 type TraceLeafCountFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type TraceReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize, *mut u32, usize, *mut u32) -> c_int;
+type TokenizeFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int, *mut i32, c_int) -> c_int;
+type DecisionRowsFn = unsafe extern "C" fn(*mut c_void, *mut u32, c_int, *mut f32, usize, *mut c_int) -> c_int;
+type LastLogitsFn = unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32) -> c_int;
 type ReplayFn = unsafe extern "C" fn(
     *mut c_void,
     *const i32,
@@ -101,7 +105,7 @@ type SeqReplayFn = unsafe extern "C" fn(
     *mut u32,
 ) -> c_int;
 
-pub(crate) const ABI: c_int = 9;
+pub(crate) const ABI: c_int = 16;
 /// Context kept for the block task while the context pad is resident.
 const TASK_CONTEXT_TOKENS: c_int = 64;
 /// Largest captured leaf the engine hands back.
@@ -167,10 +171,14 @@ struct Engine {
     seq_configure: SeqConfigureFn,
     seq_roots: SeqRootsFn,
     seq_replay: SeqReplayFn,
+    decision_rows: DecisionRowsFn,
+    last_logits: LastLogitsFn,
+    tokenize: TokenizeFn,
     ctx_acquire: CtxAcquireFn,
     free: FreeFn,
     tensor_device: Option<TensorDeviceFn>,
     canonical_blob: Option<CanonBlobFn>,
+    full_last: Option<FullLastFn>,
     last_error: Option<ErrorFn>,
     gguf: String,
     attempt: u64,
@@ -491,12 +499,18 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
         ) else {
             return Err(failed("symbols", format!("{} is missing sequence symbols", so.display()), false));
         };
-        let Some(ctx_acquire) = sym::<CtxAcquireFn>(lib, "keryx_llama_context_acquire") else {
+        let (Some(ctx_acquire), Some(decision_rows), Some(last_logits), Some(tokenize)) = (
+            sym::<CtxAcquireFn>(lib, "keryx_llama_context_acquire"),
+            sym::<DecisionRowsFn>(lib, "keryx_llama_decision_rows"),
+            sym::<LastLogitsFn>(lib, "keryx_llama_last_logits"),
+            sym::<TokenizeFn>(lib, "keryx_llama_tokenize"),
+        ) else {
             return Err(failed("symbols", format!("{} is missing context symbols", so.display()), false));
         };
         let last_error = sym::<ErrorFn>(lib, "keryx_llama_last_error");
         let tensor_device = sym::<TensorDeviceFn>(lib, "keryx_llama_tensor_device");
         let canonical_blob = sym::<CanonBlobFn>(lib, "keryx_llama_canonical_blob");
+        let full_last = sym::<FullLastFn>(lib, "keryx_llama_set_full_last");
         if let Some(want) = sym::<WantCanonFn>(lib, "keryx_llama_want_canonical") {
             want(canonical as c_int);
         }
@@ -566,10 +580,14 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
             seq_configure,
             seq_roots,
             seq_replay,
+            decision_rows,
+            last_logits,
+            tokenize,
             ctx_acquire,
             free,
             tensor_device,
             canonical_blob,
+            full_last,
             last_error,
             gguf: gguf.to_string(),
             attempt,
@@ -920,6 +938,103 @@ pub fn generate_traced(
     Ok(TracedGeneration { text, tokens, n_prompt: n_prompt.max(0) as u32, n_pos, ubatch, leaves, seq })
 }
 
+/// Token ids of `text` on the engine hosting `gguf` on `gpu`, special tokens parsed when
+/// `special`.
+pub fn tokenize(gguf: &str, gpu: usize, text: &str, special: bool) -> Result<Vec<i32>, String> {
+    let slot = slot(gpu);
+    let g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;
+    let e = g.as_ref().filter(|e| e.gguf == gguf).ok_or_else(|| "no engine hosts this model".to_string())?;
+    let len = c_int::try_from(text.len()).map_err(|_| "text too long".to_string())?;
+    let mut out = vec![0i32; text.len() + 16];
+    let _native = native();
+    let n = unsafe { (e.tokenize)(e.model, text.as_ptr() as *const c_char, len, special as c_int, out.as_mut_ptr(), out.len() as c_int) };
+    if n < 0 {
+        return Err(engine_error(e, &format!("tokenization failed ({n})")));
+    }
+    out.truncate(n as usize);
+    Ok(out)
+}
+
+/// A traced decision prompt: its trace and the head rows of its marker positions and last position.
+#[derive(Debug, Clone, Default)]
+pub struct TracedDecision {
+    pub ubatch: Vec<u32>,
+    pub leaves: Vec<[u8; 32]>,
+    pub seq: Option<Vec<[u8; 32]>>,
+    /// Marker positions, then the last position.
+    pub positions: Vec<u32>,
+    pub rows: Vec<Vec<f32>>,
+}
+
+/// Traces `tokens` as the prompt of a decision model and reads its head rows.
+pub fn trace_decision(gguf: &str, gpu: usize, tokens: &[i32]) -> Result<TracedDecision, GenError> {
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| GenError::Unavailable)?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, gpu, tokens)?;
+    let mut n: c_int = 0;
+    let rc = unsafe { (e.decision_rows)(e.model, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, &mut n) };
+    if rc == -1 || n <= 0 {
+        return Err(GenError::Failed(engine_error(e, "no decision rows")));
+    }
+    let mut positions = vec![0u32; n as usize];
+    let mut flat = vec![0f32; n as usize * 1024];
+    let width = unsafe { (e.decision_rows)(e.model, positions.as_mut_ptr(), n, flat.as_mut_ptr(), flat.len(), &mut n) };
+    if width <= 0 || n as usize != positions.len() || n as usize * width as usize > flat.len() {
+        return Err(GenError::Failed(engine_error(e, &format!("decision rows unavailable ({width})"))));
+    }
+    let rows = flat.chunks_exact(width as usize).take(n as usize).map(<[f32]>::to_vec).collect();
+    Ok(TracedDecision { ubatch, leaves, seq, positions, rows })
+}
+
+/// A traced label-decision prompt: its trace and the logits of the label tokens at its last position.
+#[derive(Debug, Clone, Default)]
+pub struct TracedLabels {
+    pub ubatch: Vec<u32>,
+    pub leaves: Vec<[u8; 32]>,
+    pub seq: Option<Vec<[u8; 32]>>,
+    pub logits: Vec<f32>,
+}
+
+/// Traced evaluation of the prompt `tokens` and the logits of `labels` at its last position.
+pub fn trace_labels(gguf: &str, gpu: usize, tokens: &[i32], labels: &[u32]) -> Result<TracedLabels, GenError> {
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| GenError::Unavailable)?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, gpu, tokens)?;
+    let ids: Vec<i32> = labels.iter().map(|&l| l as i32).collect();
+    let mut logits = vec![0f32; ids.len()];
+    let rc = unsafe { (e.last_logits)(e.model, ids.as_ptr(), ids.len() as c_int, logits.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(GenError::Failed(engine_error(e, &format!("label logits unavailable ({rc})"))));
+    }
+    Ok(TracedLabels { ubatch, leaves, seq, logits })
+}
+
+/// Traced evaluation of a prompt with nothing generated: its batching, leaves and sequence roots.
+#[allow(clippy::type_complexity)]
+fn trace_prompt(e: &mut Engine, gpu: usize, tokens: &[i32]) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), GenError> {
+    ensure_full_context(e, gpu, 0).map_err(GenError::Failed)?;
+    let e = &*e;
+    if tokens.len() + 16 > e.n_ctx.max(0) as usize {
+        return Err(GenError::PromptTooLong(format!("{} prompt tokens do not fit the {}-token context", tokens.len(), e.n_ctx)));
+    }
+    let _native = native();
+    let rc = unsafe { (e.trace_tokens)(e.model, tokens.as_ptr(), tokens.len() as c_int) };
+    if rc != 0 {
+        return Err(GenError::Failed(engine_error(e, &format!("traced evaluation failed ({rc})"))));
+    }
+    let mut n_pos: u32 = 0;
+    let mut leaves = vec![[0u8; 32]; tokens.len() * e.trace_leaves];
+    let mut ubatch = vec![0u32; tokens.len()];
+    let rc = unsafe { (e.trace_read)(e.model, leaves.as_mut_ptr() as *mut u8, leaves.len() * 32, ubatch.as_mut_ptr(), ubatch.len(), &mut n_pos) };
+    if rc != 0 || n_pos as usize != tokens.len() {
+        return Err(GenError::Failed(format!("trace read failed ({rc}), {n_pos} positions traced for {} fed", tokens.len())));
+    }
+    let seq = if e.seq_leaves > 0 { Some(read_seq_roots(e).map_err(GenError::Failed)?) } else { None };
+    Ok((ubatch, leaves, seq))
+}
+
 fn read_seq_roots(e: &Engine) -> Result<Vec<[u8; 32]>, String> {
     let mut roots = vec![[0u8; 32]; e.seq_leaves];
     let mut n: u32 = 0;
@@ -935,6 +1050,19 @@ pub type SeqLayer = [u32; 5];
 
 /// Enables the sequence leaves on the engine hosting `gguf` on `gpu` (`layers` empty: disables
 /// them); returns the sequence leaves per response.
+/// Runs the last layer over every row instead of the output rows only.
+pub fn set_full_last(gguf: &str, gpu: usize, on: bool) -> Result<(), String> {
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf).ok_or_else(|| "no engine hosts this model".to_string())?;
+    let f = e.full_last.ok_or_else(|| "engine lacks keryx_llama_set_full_last".to_string())?;
+    let _native = native();
+    match unsafe { f(e.model, on as c_int) } {
+        0 => Ok(()),
+        rc => Err(engine_error(e, &format!("full last layer switch failed ({rc})"))),
+    }
+}
+
 pub fn seq_configure(gguf: &str, gpu: usize, layers: &[SeqLayer], n_attn: u32, n_recur: u32, seq_heads: u32, interval: u32) -> Result<usize, String> {
     let slot = slot(gpu);
     let mut g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;
@@ -944,7 +1072,8 @@ pub fn seq_configure(gguf: &str, gpu: usize, layers: &[SeqLayer], n_attn: u32, n
         key.extend_from_slice(&v.to_le_bytes());
     }
     let key = *blake3::hash(&key).as_bytes();
-    let n_leaves = if layers.is_empty() { 0 } else { 2 * seq_heads as usize * (n_attn + n_recur) as usize + seq_heads as usize * n_attn as usize };
+    let n_comp = layers.iter().filter(|l| l[1] == 5).count();
+    let n_leaves = if layers.is_empty() { 0 } else { 2 * seq_heads as usize * (n_attn + n_recur) as usize + seq_heads as usize * n_attn as usize + n_comp };
     if e.seq_layout == key && e.seq_leaves == n_leaves {
         return Ok(n_leaves);
     }

@@ -1,0 +1,80 @@
+diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
+index 120ba42de..46d28f726 100644
+--- a/ggml/src/ggml-cuda/q8canon.cu
++++ b/ggml/src/ggml-cuda/q8canon.cu
+@@ -19,6 +19,8 @@
+ #define Q8C_LOOP_FIELDS  38
+ // u32 fields of a relative-attention descriptor (verifiable-inference REL_FIELDS)
+ #define Q8C_REL_FIELDS   16
++// u32 fields of a split FFN descriptor (verifiable-inference SPLIT_FFN_FIELDS)
++#define Q8C_SPLIT_FIELDS 3
+ #define Q8C_MAX_SCHUNKS  262144
+ #define Q8C_CAP_BYTES    (1u << 22)
+ #define Q8C_MAX_DEVICES  16
+@@ -412,6 +414,8 @@ struct q8c_dev {
+     const ggml_tensor * situ_ids  = nullptr;
+     // layers are execution slots of a looped block-residual model
+     bool loop = false;
++    // each layer commits its MoE output on its own leaf
++    bool moe_out = false;
+     std::vector<q8c_product> prod;
+     uint32_t n_products = 0;
+     uint32_t n_layers   = 0;
+@@ -494,6 +498,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     uint32_t n_engram = 0, comp_sel = 0;
+     bool comp_any = false;
+     bool loop = false;
++    bool split = false;
+     bool hc = false;
+     size_t o = 16;
+     for (uint32_t i = 0; i < n_entries; ++i) {
+@@ -534,6 +539,11 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+             if (o + 1 + 4*Q8C_REL_FIELDS <= len && b[o] == 21) {
+                 o += 1 + 4*Q8C_REL_FIELDS;
+             }
++            // dense FFN beside the routed experts
++            if (o + 1 + 4*Q8C_SPLIT_FIELDS <= len && b[o] == 22) {
++                o += 1 + 4*Q8C_SPLIT_FIELDS;
++                split = true;
++            }
+             if (o + 5 <= len && b[o] == 19) {
+                 o += 5;
+             }
+@@ -639,6 +649,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     s.n_router   = moe ? n_layers : 0;
+     s.ple        = ple;
+     s.loop       = loop;
++    s.moe_out    = loop || split;
+     if (comp_any) {
+         if (n_sel != 0) {
+             return false;
+@@ -654,7 +665,7 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     s.n_engram   = n_engram;
+     s.hc         = hc;
+     // a looped model also commits the MoE output of each slot, after the n-gram leaves
+-    s.nl = 2*n_products + (ple ? 3 : 2)*n_layers + s.n_router + (ple ? 2 : 0) + n_sel + n_engram + (loop ? n_layers : 0) + 1;
++    s.nl = 2*n_products + (ple ? 3 : 2)*n_layers + s.n_router + (ple ? 2 : 0) + n_sel + n_engram + (s.moe_out ? n_layers : 0) + 1;
+     return true;
+ }
+ 
+@@ -930,7 +941,7 @@ static int q8c_resid_leaf(const q8c_dev & s, const char * name) {
+     if (is("ffn_inp") || (!s.loop && (is("attn_residual") || is("attn_out")))) {
+         return base;
+     }
+-    if (s.loop && is("ffn_moe_out")) {
++    if (s.moe_out && is("ffn_moe_out")) {
+         return after + (int) (s.n_router + s.n_sel + s.n_engram + il);
+     }
+     if (s.n_router > 0 && is("ffn_moe_logits")) {
+@@ -1121,6 +1132,11 @@ void ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream) {
+         return;
+     }
+     const ggml_tensor * mm = node->src[0];
++    // a GLU fed by the gate and up views of one fused product
++    if (mm && node->op == GGML_OP_GLU && mm->op == GGML_OP_VIEW && node->src[1] && node->src[1]->op == GGML_OP_VIEW
++        && mm->view_src && mm->view_src == node->src[1]->view_src) {
++        mm = mm->view_src;
++    }
+     if (!mm || (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) || !mm->src[0]) {
+         return;
+     }
