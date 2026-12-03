@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use anyhow::{anyhow, Result};
@@ -1953,7 +1953,10 @@ pub fn set_device_tier(device_id: u32, tier: crate::models::Tier) {
 /// affected GPUs switch to the era-correct model in place, no restart. No-op each block until a
 /// device's era-correct model actually changes — and inert entirely with the current fixed post-H5
 /// lineup. Called each tick from the loop, so a miner upgraded before a gate crosses over on its own.
+static ERA_DAA: AtomicU64 = AtomicU64::new(0);
+
 pub fn advance_mining_tier_if_due(daa: u64) {
+    let daa = ERA_DAA.fetch_max(daa, Ordering::AcqRel).max(daa);
     if inference_paused() {
         return;
     }
