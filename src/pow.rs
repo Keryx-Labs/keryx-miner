@@ -287,6 +287,7 @@ impl State {
         nonce: u64,
         index: &WeightIndex,
         tier: u8,
+        model_id: &[u8; 32],
         device_id: u32,
         task: Option<&keryx_miner::block_task::DeviceTask>,
     ) -> Option<BlockSeed> {
@@ -315,9 +316,8 @@ impl State {
                 pom::pom_block_seed_v4(&pph, timestamp, nonce)
             };
             let pad = if self.daa_score >= pom::pom_v5_activation_daa() {
-                let model_id = keryx_miner::pom_gpu::mining_model_id(device_id)?;
                 let n = Some(keryx_miner::pom_v5::pom_v5_pad_tiles(tier, self.daa_score)).filter(|n| *n > 0)?;
-                Some((keryx_miner::pom_v5::v5_pad_seed(tier, &model_id, &index.r_t), n))
+                Some((keryx_miner::pom_v5::v5_pad_seed(tier, model_id, &index.r_t), n))
             } else {
                 None
             };

@@ -68,10 +68,10 @@ fn mark_fatal_gpu_fault(device: &str, message: &str) {
 
 static NO_PAD_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Seed and tile count of the v5 context pad of the tier `device_id` mines at `daa`.
-fn pom_v5_pad(device_id: u32, daa: u64) -> Option<([u8; 32], u64)> {
-    let tier = keryx_miner::pom_gpu::current_tier(device_id, daa)?;
-    let model_id = keryx_miner::pom_gpu::mining_model_id(device_id)?;
+/// Seed and tile count of the v5 context pad of `model_id` at `daa`.
+fn pom_v5_pad(model_id: Option<[u8; 32]>, daa: u64) -> Option<([u8; 32], u64)> {
+    let model_id = model_id?;
+    let tier = keryx_miner::models::pom_tier_index(&model_id, daa)?;
     let index = keryx_miner::pom::active_index_for_model(&model_id)?;
     let n = keryx_miner::pom_v5::pom_v5_pad_tiles(tier, daa);
     if n == 0 {
@@ -544,7 +544,8 @@ impl MinerManager {
                         };
                         let batch = if v4 { v4_batch.unwrap_or(POM_V4_BATCH_UNSIZED) } else if v3 { POM_V3_BATCH } else { POM_BATCH };
                         let v5 = v4 && daa >= keryx_miner::pom::pom_v5_activation_daa();
-                        let pad = if v5 { pom_v5_pad(worker_device_id, daa) } else { None };
+                        let mined_model = keryx_miner::pom_gpu::mining_model_id(worker_device_id);
+                        let pad = if v5 { pom_v5_pad(mined_model, daa) } else { None };
                         if v5 && pad.is_none() {
                             keryx_miner::pom_gpu::log_throttled(worker_device_id, "no-pad", || {
                                 let model = keryx_miner::pom_gpu::mining_model_id(worker_device_id);
@@ -571,9 +572,9 @@ impl MinerManager {
                             let effective: Option<&Box<pow::State>> = task_state.as_ref().map(|ts| &ts.2).or(state.as_ref());
                             let job = effective.and_then(|s| {
                                 let tier = keryx_miner::pom_gpu::current_tier(worker_device_id, s.daa_score)?;
-                                let model_id = keryx_miner::pom_gpu::mining_model_id(worker_device_id)?;
+                                let model_id = keryx_miner::pom_gpu::mining_model_id(worker_device_id).filter(|m| Some(*m) == mined_model)?;
                                 let idx = keryx_miner::pom::active_index_for_model(&model_id)?;
-                                Some((s, tier, idx))
+                                Some((s, tier, model_id, idx))
                             });
                             // Pool shares build their proof off the mining thread; solo blocks stay
                             // inline so the card stops grinding a template it already won.
@@ -582,7 +583,7 @@ impl MinerManager {
                                 .filter(|(s, ..)| s.is_pool_share() && pom_proof_overlap)
                                 .and_then(|_| InflightProofPermit::try_acquire(&inflight_proofs, MAX_INFLIGHT_PROOFS));
                             let built = match (job, permit) {
-                                (Some((s, tier, idx)), Some(permit)) => {
+                                (Some((s, tier, model_id, idx)), Some(permit)) => {
                                     let s = s.clone();
                                     let tx = send_channel.clone();
                                     let device_id = device_id.clone();
@@ -590,7 +591,7 @@ impl MinerManager {
                                     let task = task.clone();
                                     thread::spawn(move || {
                                         let _permit = permit;
-                                        if let Some(mut block_seed) = s.generate_block_if_pom(nonce, idx.as_ref(), tier, worker_device_id, task.as_deref()) {
+                                        if let Some(mut block_seed) = s.generate_block_if_pom(nonce, idx.as_ref(), tier, &model_id, worker_device_id, task.as_deref()) {
                                             block_seed.set_device_id(&device_id);
                                             match tx.blocking_send(block_seed.clone()) {
                                                 Ok(()) => block_seed.report_block(&worker_id),
@@ -600,7 +601,7 @@ impl MinerManager {
                                     });
                                     None
                                 }
-                                (job, _) => job.and_then(|(s, tier, idx)| s.generate_block_if_pom(nonce, idx.as_ref(), tier, worker_device_id, task.as_deref())),
+                                (job, _) => job.and_then(|(s, tier, model_id, idx)| s.generate_block_if_pom(nonce, idx.as_ref(), tier, &model_id, worker_device_id, task.as_deref())),
                             };
                             if let Some(mut block_seed) = built {
                                 block_seed.set_device_id(&device_id);
@@ -774,7 +775,7 @@ impl MinerManager {
                         // model's index is built; its tier index is per-block.
                         keryx_miner::pom::any_active_index().and_then(|(model_id, idx)| {
                             let tier = keryx_miner::models::pom_tier_index(&model_id, state_ref.daa_score)?;
-                            state_ref.generate_block_if_pom(nonce.0, idx.as_ref(), tier, 0, None)
+                            state_ref.generate_block_if_pom(nonce.0, idx.as_ref(), tier, &model_id, 0, None)
                         })
                     } else {
                         state_ref.generate_block_if_pow(nonce.0)
