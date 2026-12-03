@@ -1686,6 +1686,11 @@ pub fn uninstall(device_id: u32) {
         if !wait_for_sole_owner(&miner, std::time::Duration::from_secs(30)) {
             log::error!("PoM[gpu{}]: a walk still holds the miner after 30s — releasing anyway", device_id);
         }
+        let _ = miner.ctx.bind_to_thread();
+        let stream = Arc::clone(&miner.stream);
+        drop(miner);
+        // Frees are stream-ordered: sync so the VRAM is back before another allocator needs it.
+        let _ = stream.synchronize();
     }
 }
 
