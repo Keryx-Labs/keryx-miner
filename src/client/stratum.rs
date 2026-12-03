@@ -989,10 +989,10 @@ impl StratumHandler {
 
     /// Why `request` cannot be served whatever the GPU state, checked before it waits in the queue.
     async fn early_refusal(&self, request: &AiRequest) -> Option<&'static str> {
-        request.trace?;
         if let Some(reason) = trace_refusal(request, self.last_daa) {
             return Some(reason);
         }
+        request.trace?;
         let traces = self.pool_traces.lock().await;
         if traces.contains_key(&request.request_hash.to_ascii_lowercase()) {
             return Some("already answered by this worker");
@@ -1660,12 +1660,18 @@ impl ModelAnnouncement {
 }
 
 fn trace_refusal(request: &AiRequest, job_daa: u64) -> Option<&'static str> {
-    let trace = request.trace?;
+    // Requests received before the first job wait in the queue until its DAA is known.
+    let known = job_daa != 0;
+    let Some(trace) = request.trace else {
+        return (known && job_daa >= keryx_miner::pom::verifiable_inference_activation_daa()).then_some("untraced answers are not served");
+    };
     if !trace.chain {
         return Some("untraced-chain answers are not served");
     }
-    // Requests received before the first job wait in the queue until its DAA is known.
-    if job_daa != 0 && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
+    if known && !trace.attention && keryx_miner::trace::attention_active(job_daa) {
+        return Some("answers without attention are not served");
+    }
+    if known && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
         return Some("trace tier does not match the model");
     }
     None
@@ -1739,7 +1745,7 @@ mod tests {
         use keryx_miner::models::{GEMMA_4_12B_ABLITERATED, GEMMA_4_26B_A4B};
 
         let h18 = keryx_miner::pom::h18_activation_daa();
-        let request = |model_id, tier| {
+        let with_ext = |model_id: [u8; 32], ext: serde_json::Value| {
             let hash = "ab".repeat(32);
             AiRequest::parse(AiRequestParams::WithExt((
                 hash.clone(),
@@ -1749,14 +1755,17 @@ mod tests {
                 BASE64.encode("Describe a leaf."),
                 24,
                 "0".into(),
-                serde_json::json!({ "trace": { "tier": tier, "chain": true } }),
+                ext,
             )))
             .unwrap()
         };
+        let request = |model_id, tier| with_ext(model_id, serde_json::json!({ "trace": { "tier": tier, "chain": true, "attention": true } }));
         let legacy = request(GEMMA_4_12B_ABLITERATED.model_id, 2);
         let next = request(GEMMA_4_26B_A4B.model_id, 2);
         let wrong_tier = request(GEMMA_4_26B_A4B.model_id, 1);
         let mismatch = Some("trace tier does not match the model");
+        let untraced = with_ext(GEMMA_4_26B_A4B.model_id, serde_json::json!({}));
+        let no_attention = with_ext(GEMMA_4_26B_A4B.model_id, serde_json::json!({ "trace": { "tier": 2, "chain": true, "attention": false } }));
 
         assert_eq!(trace_refusal(&legacy, 0), None);
         assert_eq!(trace_refusal(&legacy, h18 - 1), None);
@@ -1764,6 +1773,10 @@ mod tests {
         assert_eq!(trace_refusal(&legacy, h18), mismatch);
         assert_eq!(trace_refusal(&next, h18), None);
         assert_eq!(trace_refusal(&wrong_tier, h18), mismatch);
+        assert_eq!(trace_refusal(&untraced, 0), None);
+        assert_eq!(trace_refusal(&untraced, h18), Some("untraced answers are not served"));
+        assert_eq!(trace_refusal(&no_attention, 0), None);
+        assert_eq!(trace_refusal(&no_attention, h18), Some("answers without attention are not served"));
     }
 
     #[test]
