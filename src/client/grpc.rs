@@ -311,6 +311,12 @@ struct PendingTrace {
     response_tx: Option<crate::proto::RpcTransaction>,
 }
 
+/// Path and partials of an attention phase body, dense or compressed.
+fn attn_phase_of(body: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
+    use keryx_verifiable_inference::opening::{AttnOpening, CompAttnOpening};
+    AttnOpening::decode(body).map(|o| (o.path, o.partials)).or_else(|| CompAttnOpening::decode(body).map(|o| (o.path, o.partials)))
+}
+
 /// The attention phases of an audited response, phase order.
 struct AttnPhases {
     /// Unsigned body, opening transaction, signed payload and accepting chain block of each
@@ -354,9 +360,9 @@ impl AttnPhases {
     }
 
     fn restored(s: keryx_miner::trace_store::StoredAttn, txid: String) -> Option<Self> {
-        let last = keryx_verifiable_inference::opening::AttnOpening::decode(s.bodies.last()?)?;
+        let (path, _) = attn_phase_of(s.bodies.last()?)?;
         let n = s.bodies.len();
-        if last.path.len() + 1 != n {
+        if path.len() + 1 != n {
             return None;
         }
         let mut accepted = vec![Some(String::new()); n - 1];
@@ -370,8 +376,8 @@ impl AttnPhases {
             txids,
             payloads,
             accepted,
-            child_blocks: vec![None; last.path.len()],
-            path: last.path,
+            child_blocks: vec![None; path.len()],
+            path,
             deadline_daa: s.deadline_daa,
             opened: false,
             failures: 0,
@@ -392,7 +398,7 @@ impl AttnPhases {
 
     /// Partials the last submitted phase committed; empty after the last phase.
     fn last_partials(&self) -> Vec<u8> {
-        self.bodies.last().and_then(|b| keryx_verifiable_inference::opening::AttnOpening::decode(b)).map(|o| o.partials).unwrap_or_default()
+        self.bodies.last().and_then(|b| attn_phase_of(b)).map(|(_, partials)| partials).unwrap_or_default()
     }
 
     /// Chain block that accepted the last submitted phase, when its child is still to draw.
@@ -1943,7 +1949,7 @@ impl KeryxdHandler {
         let mut phased = None;
         for piece in pieces {
             let Some(tx) = self.opening_tx(response_txid, seed_hash, seed_daa, &piece) else { return };
-            if keryx_verifiable_inference::opening::AttnOpening::decode(&piece).is_some_and(|o| !o.partials.is_empty()) {
+            if attn_phase_of(&piece).is_some_and(|(_, partials)| !partials.is_empty()) {
                 phased = Some((piece.clone(), txs.len()));
             }
             txs.push((piece.len(), tx));
@@ -4160,6 +4166,26 @@ mod tests {
         let mut broken = a.stored();
         broken.bodies[1] = phase_body(vec![2, 1], 8);
         assert!(super::AttnPhases::restored(broken, "t1".into()).is_none());
+    }
+
+    #[test]
+    fn compressed_attention_phases_are_followed() {
+        let comp = |path: Vec<u64>, partials: usize| {
+            keryx_verifiable_inference::opening::CompAttnOpening { path, partials: vec![7; partials], ..Default::default() }.encode()
+        };
+        assert_eq!(super::attn_phase_of(&comp(vec![1, 3], 4)), Some((vec![1, 3], vec![7; 4])));
+        assert_eq!(super::attn_phase_of(&phase_body(vec![2], 8)), Some((vec![2], vec![7; 8])));
+        let mut a = super::AttnPhases::new(comp(vec![], 8), "t0".into(), "p0".into(), 100);
+        assert_eq!(a.last_partials(), vec![7; 8]);
+        a.accepted[0] = Some("a0".into());
+        a.path.push(2);
+        a.child_blocks.push(Some("b0".into()));
+        a.bodies.push(comp(vec![2], 8));
+        a.txids.push("t1".into());
+        a.payloads.push("p1".into());
+        a.accepted.push(Some("a1".into()));
+        let back = super::AttnPhases::restored(a.stored(), "t1".into()).unwrap();
+        assert_eq!((back.path.clone(), back.last_partials()), (vec![2], vec![7; 8]));
     }
 
     #[test]
