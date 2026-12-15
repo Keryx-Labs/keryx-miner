@@ -48,6 +48,8 @@ pub struct ChainCtx {
     pub n_moe_out: u32,
     /// The recurrent output check allows for the f16 rounding of the recorded output.
     pub recur_out_f16: bool,
+    /// An output-role product may feed the split feed-forward of the trimmed last layer.
+    pub output_role_feed: bool,
 }
 /// Relative tolerance of a residual addition, per element.
 pub const EPS_RESID: f64 = 1e-6;
@@ -173,7 +175,7 @@ pub const RESID_RMS_MAX: f64 = 1024.0;
 pub const RESID_CHUNK_RMS_MIN: f64 = 1e-4;
 
 /// RMS of `v`, in f64.
-fn rms(v: &[f32]) -> f64 {
+pub(crate) fn rms(v: &[f32]) -> f64 {
     libm::sqrt(v.iter().map(|&a| a as f64 * a as f64).sum::<f64>() / v.len().max(1) as f64)
 }
 
@@ -184,7 +186,7 @@ pub fn rms_scaled(v: &[f32], eps: f64, scale: f64) -> Vec<f64> {
 }
 
 /// Checks the input blocks `[b0, b0 + n)` against `rms_scaled(src)` times the weight fragment `w`.
-fn fragment_link(x: &[u8], layout: u8, k: usize, scaled: &[f64], w: &[f32], b0: u64, n: u64) -> Result<(), Fail> {
+pub(crate) fn fragment_link(x: &[u8], layout: u8, k: usize, scaled: &[f64], w: &[f32], b0: u64, n: u64) -> Result<(), Fail> {
     let (lo, hi) = ((b0 * 32) as usize, (((b0 + n) * 32) as usize).min(k));
     if scaled.len() != k || w.len() != hi - lo {
         return Err(Fail::Shape);
@@ -335,7 +337,7 @@ pub(crate) fn f32_weights(tier: &TierCtx, w: &(EntryOpening, ChunkRange), index:
     Ok(f32s(&open_bytes(tier, &e, &w.1, 4 * offset, 4 * n)?))
 }
 
-fn embedding(tier: &TierCtx, ctx: &ChainCtx, w: &(EntryOpening, ChunkRange), tok: u32, k: u64) -> Result<Vec<f32>, Fail> {
+pub(crate) fn embedding(tier: &TierCtx, ctx: &ChainCtx, w: &(EntryOpening, ChunkRange), tok: u32, k: u64) -> Result<Vec<f32>, Fail> {
     let e = open_entry(tier, &w.0, ctx.embd_entry as u64)?;
     if e.role != manifest::ROLE_EMBD || e.k != k || e.n_exp != 1 {
         return Err(Fail::Manifest);
@@ -344,7 +346,7 @@ fn embedding(tier: &TierCtx, ctx: &ChainCtx, w: &(EntryOpening, ChunkRange), tok
     quant::dequant_row(e.wtype, &row, k as usize).ok_or(Fail::Unsupported)
 }
 
-fn whole_leaf(pos_root: &Hash, shape: &PosShape, index: u64, l: &LeafBytes, len: u64) -> Result<Vec<f32>, Fail> {
+pub(crate) fn whole_leaf(pos_root: &Hash, shape: &PosShape, index: u64, l: &LeafBytes, len: u64) -> Result<Vec<f32>, Fail> {
     if l.bytes.len() as u64 != len {
         return Err(Fail::Shape);
     }
@@ -490,7 +492,7 @@ fn hc_mix_at(
 
 /// The `n` streams of a hyper-connection source as one flat vector: committed, or the token
 /// embedding repeated.
-fn hc_streams(tier: &TierCtx, ctx: &ChainCtx, pos_root: &Hash, shape: &PosShape, src: &HcSource, leaf: Option<u64>, n: u64, dim: u64, tok: u32) -> Result<Vec<f32>, Fail> {
+pub(crate) fn hc_streams(tier: &TierCtx, ctx: &ChainCtx, pos_root: &Hash, shape: &PosShape, src: &HcSource, leaf: Option<u64>, n: u64, dim: u64, tok: u32) -> Result<Vec<f32>, Fail> {
     match (src, leaf) {
         (HcSource::Streams(b), Some(l)) => whole_leaf(pos_root, shape, l, b, 4 * n * dim),
         (HcSource::Token(w), None) => {
@@ -585,12 +587,13 @@ pub fn verify_chain_point_half(
                 _ => return Err(Fail::Manifest),
             };
             let (n_gram, d) = (e.n_gram as u64, e.head_dim as u64);
-            if report.rank != e.kv as u64 || k != e.n_cols() as u64 * d || !d.is_multiple_of(32) {
+            let reads = report.rank == e.kv as u64 || e.ple.is_some_and(|p| report.rank == p.value as u64);
+            if !reads || k != e.n_cols() as u64 * d || !d.is_multiple_of(32) {
                 return Err(Fail::Manifest);
             }
             let t = report.t;
             let shifts = t.min(n_gram - 1);
-            if prev.len() as u64 != shifts || map.len() as u64 != 1 + shifts {
+            if prev.len() as u64 != shifts || map.len() as u64 != if e.ple.is_some() { 0 } else { 1 + shifts } {
                 return Err(Fail::Shape);
             }
             // the tokens back from t, each bound to its position by the meta leaf
@@ -605,7 +608,10 @@ pub fn verify_chain_point_half(
                 }
                 toks.push(pt.tok);
             }
-            let mut ids = toks.iter().zip(map).map(|(&tk, m)| crate::engram::mapped_id(&e, tk, m).ok_or(Fail::Trace)).collect::<Result<Vec<_>, _>>()?;
+            let mut ids = match e.ple {
+                Some(_) => crate::ple::token_ids(&toks, e.pad),
+                None => toks.iter().zip(map).map(|(&tk, m)| crate::engram::mapped_id(&e, tk, m).ok_or(Fail::Trace)).collect::<Result<Vec<_>, _>>()?,
+            };
             ids.resize(n_gram as usize, None);
             let rows = crate::engram::engram_rows(&e, &ids).ok_or(Fail::Manifest)?;
             let block = link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?;
@@ -792,6 +798,14 @@ pub fn verify_chain_point_half(
                 _ => vec![1f32; len as usize],
             };
             fragment_link(&p.x, o.layout, k as usize, &rms_scaled(&x, ctx.eps, 1.0), &w, b0, n)?;
+        }
+        (
+            manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_FFN_IN | manifest::LINK_HCG_HEAD_IN | manifest::LINK_HCG_UP | manifest::LINK_HCG_ATTN_PRE
+            | manifest::LINK_HCG_FFN_PRE | manifest::LINK_HCG_HEAD_PRE,
+            _,
+        ) => {
+            let block = link_block(seed, i, &p.x, o.layout, k).ok_or(Fail::Shape)?;
+            crate::hcg::verify_link(tier, ctx, &o.pos_root, &shape, tok, &pl, report.rank, (&p.x, o.layout, k, block), link)?;
         }
         (manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD, LinkOpening::Mix { layer: le, states, query, norm, ctrl })
             if o.input.n_exp == 1 || pl.link == manifest::LINK_MIX_FFN =>
@@ -1215,8 +1229,13 @@ impl MoeCheck<'_> {
 
 /// Whether a product of role `role` may feed a residual of a layer, `trimmed` = the last layer
 /// kept only at the output positions.
-fn layer_role(role: u8, trimmed: bool) -> bool {
+pub(crate) fn layer_role(role: u8, trimmed: bool) -> bool {
     role == manifest::ROLE_PRODUCT || (trimmed && role == manifest::ROLE_OUTPUT)
+}
+
+/// [`layer_role`] for the split feed-forward of `layer`.
+fn split_feed_role(role: u8, ctx: &ChainCtx, layer: u64) -> bool {
+    layer_role(role, ctx.output_role_feed && ctx.trim_last && layer + 1 == ctx.n_layers as u64)
 }
 
 /// Position of a residual point of `layer`.
@@ -1269,6 +1288,9 @@ pub fn verify_resid_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     }
     if let Some(hc) = ll.hc {
         return verify_hc_resid(tier, ctx, resp, seed, p, (layer, kind, t, d[2]), &ll, &hc, rank, pe.m);
+    }
+    if let Some(hc) = ll.hcg {
+        return crate::hcg::verify_resid(tier, ctx, resp, seed, p, (layer, kind, t, d[2]), &ll, &hc, rank, pe.m);
     }
     let dim = pe.m;
     let total = 4 * dim;
@@ -1409,7 +1431,7 @@ fn verify_loop_resid(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &
         if p.src != ResidSrc::None {
             return Err(Fail::Shape);
         }
-        let (out, mags) = hc_moe_out(tier, ctx, &pos_root, &shape, seed, (layer, dim, c, p.n_ubatch), &moe, m, &vec![0f32; n])?;
+        let (out, mags, _) = hc_moe_out(tier, ctx, &pos_root, &shape, seed, (layer, dim, c, p.n_ubatch), &moe, m, &vec![0f32; n], None)?;
         let ok = dst.iter().zip(out.iter().zip(&mags)).all(|(&y, (&v, &m))| (y as f64 - v).abs() <= EPS_RESID * m + 4.0 * f32::MIN_POSITIVE as f64);
         return if ok { Ok(()) } else { Err(Fail::Mismatch) };
     }
@@ -1596,11 +1618,15 @@ impl SplitSite<'_> {
 /// rounding of the scale over 127 steps.
 const Q8_ROUND: f64 = 0.6;
 
+/// Output of a MoE half on one chunk: the values, their magnitudes, and the slack of the shared
+/// expert's gate.
+pub(crate) type MoeOut = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// The output of a hyper-connection MoE half on chunk `c` of its streams: `sum_e w_e down_e +
 /// shexp`, the routed experts and their weights checked against the router input committed by the
 /// gate product of the experts. Returns the values and their magnitudes.
 #[allow(clippy::too_many_arguments)]
-fn hc_moe_out(
+pub(crate) fn hc_moe_out(
     tier: &TierCtx,
     ctx: &ChainCtx,
     pos_root: &Hash,
@@ -1610,10 +1636,11 @@ fn hc_moe_out(
     moe: &manifest::MoeLinks,
     m: &HcMoe,
     shexp: &[f32],
-) -> Result<(Vec<f64>, Vec<f64>), Fail> {
+    shexp_gate: Option<&(EntryOpening, ChunkRange)>,
+) -> Result<MoeOut, Fail> {
     let np = tier.n_products;
     let n_used = ctx.n_used as u64;
-    if n_used == 0 || m.slots.len() as u64 != n_used || moe.shexp_gate != manifest::NONE {
+    if n_used == 0 || m.slots.len() as u64 != n_used || (moe.shexp_gate == manifest::NONE) != shexp_gate.is_none() {
         return Err(Fail::Shape);
     }
     let re = open_entry(tier, &m.router_row.0, moe.router as u64)?;
@@ -1670,9 +1697,35 @@ fn hc_moe_out(
     if ys.iter().any(|y| y.len() != shexp.len()) {
         return Err(Fail::Shape);
     }
-    let out = (0..shexp.len()).map(|j| shexp[j] as f64 + w.iter().zip(&ys).map(|(a, y)| a * y[j] as f64).sum::<f64>()).collect();
-    let mags = (0..shexp.len()).map(|j| (shexp[j] as f64).abs() + w.iter().zip(&ys).map(|(a, y)| (a * y[j] as f64).abs()).sum::<f64>()).collect();
-    Ok((out, mags))
+    // the gate of the shared expert reads the router input as the experts commit it
+    let (g, g_tol) = match shexp_gate {
+        None => (1.0, 0.0),
+        Some((ge, gr)) => {
+            let e = open_entry(tier, ge, moe.shexp_gate as u64)?;
+            if e.role != manifest::ROLE_ROUTER || e.wtype != 0 || e.k != dim || e.m != 1 {
+                return Err(Fail::Manifest);
+            }
+            let (mut dot, mut err) = (0f64, 0f64);
+            for (j, &wj) in f32s(&open_bytes(tier, &e, gr, 0, 4 * dim)?).iter().enumerate() {
+                let (d, q) = &blocks[j / 32];
+                let v = q[j % 32] as f64 * *d as f64;
+                dot += wj as f64 * v;
+                err += (wj as f64 * v).abs() * EPS_ROUTER + (wj as f64 * *d as f64).abs() * Q8_ROUND;
+            }
+            let sig = |x: f64| 1.0 / (1.0 + libm::exp(-x));
+            let g = sig(dot);
+            (g, (sig(dot + err) - g).max(g - sig(dot - err)))
+        }
+    };
+    if !g.is_finite() || !g_tol.is_finite() {
+        return Err(Fail::Mismatch);
+    }
+    let shexp: Vec<f64> = shexp.iter().map(|&v| v as f64).collect();
+    let slack = shexp.iter().map(|v| v.abs() * g_tol).collect();
+    let shexp: Vec<f64> = shexp.iter().map(|v| v * g).collect();
+    let out = (0..shexp.len()).map(|j| shexp[j] + w.iter().zip(&ys).map(|(a, y)| a * y[j] as f64).sum::<f64>()).collect();
+    let mags = (0..shexp.len()).map(|j| shexp[j].abs() + w.iter().zip(&ys).map(|(a, y)| (a * y[j] as f64).abs()).sum::<f64>()).collect();
+    Ok((out, mags, slack))
 }
 
 /// Chunk of a hyper-connection residual drawn from `d2`: the stream, the chunk within the stream,
@@ -1724,7 +1777,10 @@ fn verify_hc_resid(
     let off = (jc * B3_CHUNK as u64 / 4) as usize;
     let o = leaf_chunk(&pos_root, &shape, 2 * rank + 1, &h.o, 4 * dim, jc)?;
     let (o, o_mag): (Vec<f64>, Vec<f64>) = match (kind, ll.moe, &h.moe) {
-        (Resid::Out, Some(moe), Some(hm)) => hc_moe_out(tier, ctx, &pos_root, &shape, seed, (layer, dim, jc, p.n_ubatch), &moe, hm, &o)?,
+        (Resid::Out, Some(moe), Some(hm)) => {
+            let (v, mag, _) = hc_moe_out(tier, ctx, &pos_root, &shape, seed, (layer, dim, jc, p.n_ubatch), &moe, hm, &o, None)?;
+            (v, mag)
+        }
         (Resid::Out, Some(_), None) | (_, _, Some(_)) => return Err(Fail::Shape),
         _ => (o.iter().map(|&v| v as f64).collect(), o.iter().map(|&v| (v as f64).abs()).collect()),
     };
@@ -1789,10 +1845,10 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
     let rank = if kind == Resid::Attn { ll.proj } else { ll.down } as u64;
     let pe = open_entry(tier, &p.product, rank)?;
     let (dim, per) = (pe.m, (B3_CHUNK / 4) as u64);
-    let (c, dst_c, dst_total) = match ll.hc {
-        Some(hc) => {
-            let (s, jc, cps) = hc_resid_chunk(d[2], hc.n_hc as u64, dim).ok_or(Fail::Shape)?;
-            (jc, s * cps + jc, 4 * hc.n_hc as u64 * dim)
+    let (c, dst_c, dst_total) = match ll.hc.map(|h| h.n_hc).or(ll.hcg.map(|h| h.n_hc)) {
+        Some(n_hc) => {
+            let (s, jc, cps) = hc_resid_chunk(d[2], n_hc as u64, dim).ok_or(Fail::Shape)?;
+            (jc, s * cps + jc, 4 * n_hc as u64 * dim)
         }
         None => {
             let c = d[2] % n_chunks(4 * dim);
@@ -1812,6 +1868,7 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
         ResidAdd::Normed { y, .. } => y_at(&y.bytes, row)?,
         ResidAdd::Moe(m) => y_at(&m.shexp.chunk, row - lo)?,
         ResidAdd::Hc(h) => y_at(&h.o.chunk, row - lo)?,
+        ResidAdd::Hcg(h) => y_at(&h.o.chunk, row - lo)?,
         ResidAdd::Conv { .. } | ResidAdd::LoopMoe(_) | ResidAdd::SplitMoe(_) | ResidAdd::SplitOut(_) => return Err(Fail::Unsupported),
     };
     let f = &op.feed;
@@ -1831,10 +1888,16 @@ pub fn verify_resid_opening(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, 
             let y = y_at(&m.slots.get(slot as usize).ok_or(Fail::Shape)?.chunk, row - lo)?;
             feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, moe.down_exps as u64), (id, slot, n_used), row, y, (&er.x, &er.x_path), &er.row, None)
         }
-        (ResidAdd::Hc(h), Some(er)) if h.moe.is_some() => {
-            let (moe, hm) = (ll.moe.ok_or(Fail::Shape)?, h.moe.as_ref().unwrap());
+        (ResidAdd::Hc(_) | ResidAdd::Hcg(_), Some(er)) => {
+            let hm = match &p.add {
+                ResidAdd::Hc(h) => h.moe.as_ref(),
+                ResidAdd::Hcg(h) => h.moe.as_ref(),
+                _ => None,
+            };
+            let (moe, hm) = (ll.moe.ok_or(Fail::Shape)?, hm.ok_or(Fail::Shape)?);
             let de = open_entry(tier, &er.entry, moe.down_exps as u64)?;
-            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
+            let trimmed = ll.hcg.is_some() && ctx.trim_last && layer + 1 == n_layers;
+            if !layer_role(de.role, trimmed) || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
                 return Err(Fail::Manifest);
             }
             let n_used = ctx.n_used as u64;
@@ -1904,7 +1967,7 @@ fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpeni
         (1, ResidAdd::SplitMoe(m), Some(er)) if ll.split.is_some() && op.feed == Default::default() => {
             let moe = ll.moe.ok_or(Fail::Shape)?;
             let de = open_entry(tier, &er.entry, moe.down_exps as u64)?;
-            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
+            if !split_feed_role(de.role, ctx, layer) || de.glu_form != manifest::FORM_NONE || de.n_exp < 2 || de.m != dim {
                 return Err(Fail::Manifest);
             }
             let n_used = ctx.n_used as u64;
@@ -1917,7 +1980,7 @@ fn verify_loop_feed(tier: &TierCtx, ctx: &ChainCtx, seed: &Hash, op: &ResidOpeni
         // the dense half: one row of its down product, carried as a single-expert row
         (2, ResidAdd::SplitOut(o), Some(er)) if op.feed == Default::default() => {
             let de = open_entry(tier, &er.entry, ll.down as u64)?;
-            if de.role != manifest::ROLE_PRODUCT || de.glu_form != manifest::FORM_NONE || de.n_exp != 1 || de.m != dim {
+            if !split_feed_role(de.role, ctx, layer) || de.glu_form != manifest::FORM_NONE || de.n_exp != 1 || de.m != dim {
                 return Err(Fail::Manifest);
             }
             feed_row(tier, &shape, &pos_root, p.n_ubatch, (&de, ll.down as u64), (0, 0, 1), row, y_at(&o.mlp.bytes, row)?, (&er.x, &er.x_path), &er.row, None)
@@ -1994,6 +2057,34 @@ mod tests {
 
     fn honest_input(src: &[f32]) -> Vec<u8> {
         q8_1_row(&rms_norm(src, &norm_w(), EPS))
+    }
+
+    #[test]
+    fn output_products_feed_the_trimmed_last_layer_under_the_rule() {
+        let ctx = |trim_last, output_role_feed| ChainCtx {
+            n_layers: 4,
+            layer_base: 0,
+            embd_entry: 0,
+            eps: 1e-6,
+            embd_scale: 1.0,
+            trim_last,
+            n_used: 1,
+            n_attn: 0,
+            n_recur: 0,
+            seq_heads: 0,
+            n_sel: 0,
+            n_comp: 0,
+            n_engram: 0,
+            n_moe_out: 0,
+            recur_out_f16: false,
+            output_role_feed,
+        };
+        for (trim, rule) in [(false, false), (false, true), (true, false), (true, true)] {
+            for layer in 0..4 {
+                assert!(split_feed_role(manifest::ROLE_PRODUCT, &ctx(trim, rule), layer));
+                assert_eq!(split_feed_role(manifest::ROLE_OUTPUT, &ctx(trim, rule), layer), trim && rule && layer == 3);
+            }
+        }
     }
 
     #[test]
@@ -2413,7 +2504,7 @@ fn attn_site(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed: &Hash, op
     let keep = match (&ll.dsa, &op.sel) {
         (None, None) => None,
         (Some(dsa), Some(sel)) => {
-            if dsa.sel >= ctx.n_sel || start != 0 || a.mla_rank == 0 {
+            if dsa.sel >= ctx.n_sel || start != 0 {
                 return Err(Fail::Manifest);
             }
             let pshape = shape_any(tier, ctx);
@@ -2671,8 +2762,8 @@ fn gqa_phase(
     let sl = seq_layout(ctx);
     let krows = cache_rows(ctx, &op.seq_root, sl.kcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.kcache)?;
     let vrows = cache_rows(ctx, &op.seq_root, sl.vcache(s.slot, kv as u64), n_pos, hd, p0, p1, &op.vcache)?;
-    let keys = krows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
-    let values = vrows.iter().map(|r| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>()?;
+    let attended = |rows: &[&[u8]]| (p0..p1).zip(rows).filter(|(p, _)| s.attended(*p)).map(|(_, r)| dequant_head(r, hd)).collect::<Result<Vec<_>, _>>();
+    let (keys, values) = (attended(&krows)?, attended(&vrows)?);
     let ok = match parent {
         Some(p) => check_leaf(&gqa_query(tier, ctx, resp, op, s)?, shape.kq_scale, &keys, &values, p),
         None => {

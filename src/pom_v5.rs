@@ -23,9 +23,14 @@ pub const POM_V5_PAD_TILES_H16: [u64; 5] = [434_176, 3_008_512, 4_599_808, 6_266
 /// Context pad tiles of each H18 tier. Mirror of the node's `POM_V5_PAD_TILES_H18`.
 pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 11_763_712, 2_916_352, 9_437_184];
 
+/// Context pad tiles of each H19 tier. Mirror of the node's `POM_V5_PAD_TILES_H19`.
+pub const POM_V5_PAD_TILES_H19: &[u64] = &[3_216_384, 2_129_920, 2_331_648, 5_058_560, 3_043_328, 4_292_608, 11_763_712, 2_916_352, 9_437_184];
+
 /// Context pad tiles of `tier` at `daa`; 0 = no pad.
 pub fn pom_v5_pad_tiles(tier: u8, daa: u64) -> u64 {
-    let table: &[u64] = if daa >= crate::pom::h18_activation_daa() {
+    let table: &[u64] = if daa >= crate::pom::h19_activation_daa() {
+        POM_V5_PAD_TILES_H19
+    } else if daa >= crate::pom::h18_activation_daa() {
         POM_V5_PAD_TILES_H18
     } else if daa >= crate::pom::pad_margin_activation_daa() {
         &POM_V5_PAD_TILES_H16

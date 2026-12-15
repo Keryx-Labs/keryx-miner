@@ -1603,6 +1603,10 @@ const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
 pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
 const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
+/// Mainnet H19 gate, not scheduled. MUST equal the node's mainnet `h19_activation`.
+pub const H19_ACTIVATION_DAA: u64 = u64::MAX;
+/// Testnet H19 gate. MUST equal the node's `TESTNET_H19_ACTIVATION_DAA`.
+const TESTNET_H19_ACTIVATION_DAA: u64 = 128_000;
 
 /// Picks the gate value for the selected network (`--testnet`).
 #[inline(always)]
@@ -1742,6 +1746,12 @@ pub fn private_inference_activation_daa() -> u64 {
 /// MUST equal the node's `h18_activation`; `u64::MAX` until it is scheduled.
 pub fn h18_activation_daa() -> u64 {
     gate(H18_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA)
+}
+
+/// H19 lineup gate: nine tiers and their per-tier rules. MUST equal the node's `h19_activation`;
+/// `u64::MAX` until it is scheduled.
+pub fn h19_activation_daa() -> u64 {
+    gate(H19_ACTIVATION_DAA, TESTNET_H19_ACTIVATION_DAA)
 }
 
 /// Verifiable-inference gate. At/after this score an AiResponse carries its trace commitment

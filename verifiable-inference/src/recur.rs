@@ -33,14 +33,14 @@ fn f16_half_step(x: f64) -> f64 {
 
 /// Input of the output projection from a recorded output, and with `f16_slack` the largest
 /// change of each value over the f16 rounding of that record.
-pub(crate) fn out_projection_input(o: &[f32], gate: &[f32], norm: &[f32], eps: f64, kda: bool, f16_slack: bool) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn out_projection_input(o: &[f32], gate: &[f32], norm: &[f32], eps: f64, sigmoid_gate: bool, f16_slack: bool) -> (Vec<f64>, Vec<f64>) {
     let n = o.len() as f64;
     let ms = o.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / n;
     let rn = 1.0 / libm::sqrt(ms + eps);
     let w: Vec<f64> = (0..o.len())
         .map(|i| {
             let z = gate[i] as f64;
-            norm[i] as f64 * if kda { sigmoid(z) } else { z * sigmoid(z) }
+            norm[i] as f64 * if sigmoid_gate { sigmoid(z) } else { z * sigmoid(z) }
         })
         .collect();
     let y = (0..o.len()).map(|i| o[i] as f64 * rn * w[i]).collect();
@@ -139,6 +139,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
         return Err(Fail::Manifest);
     }
     let kda = manifest::per_key_decay(r.kind);
+    let at = r.outputs().ok_or(Fail::Manifest)?;
     let h = d[2] % nv;
     let hk = h % nk;
     let s = d[0] % n_pos.div_ceil(iv);
@@ -217,11 +218,8 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
         return Err(Fail::Shape);
     }
     let (hd64, nv64, nk64) = (hd as u64, nv, nk);
-    let (offs, in_total) = if kda {
-        ([h * hd64, h * hd64, h * hd64], 4 * nv64 * hd64)
-    } else {
-        ([hk * hd64, (nk64 + hk) * hd64, 2 * nk64 * hd64 + h * hd64], 4 * (2 * nk64 + nv64) * hd64)
-    };
+    let offs = if kda { [h * hd64, h * hd64, h * hd64] } else { [hk * hd64, (nk64 + hk) * hd64, 2 * nk64 * hd64 + h * hd64] };
+    let in_total = 4 * at.qkv;
     let srcs = [r.q, r.k, r.v];
     let mut win = vec![vec![vec![0f64; hd]; cl]; 3];
     let mut root_p = None;
@@ -267,7 +265,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
         return Err(Fail::Mismatch);
     }
     let same_root = |rt: Hash| if rt == root_p { Ok(()) } else { Err(Fail::Trace) };
-    let (rt, beta) = chunk_values(&pshape, 2 * r.beta as u64 + 1, &op.beta, 4 * nv64, h as usize, 1)?;
+    let (rt, beta) = chunk_values(&pshape, 2 * r.beta as u64 + 1, &op.beta, 4 * at.beta, h as usize, 1)?;
     same_root(rt)?;
     if !close(sigmoid(beta[0] as f64), rec.beta as f64, 0.0) {
         return Err(Fail::Mismatch);
@@ -278,7 +276,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
         return Err(Fail::Manifest);
     }
     let dt_in = de.bias == manifest::NONE;
-    let (rt, dy) = chunk_values(&pshape, 2 * r.decay as u64 + 1, &op.decay, 4 * nv64 * gw as u64, h as usize * gw, gw)?;
+    let (rt, dy) = chunk_values(&pshape, 2 * r.decay as u64 + 1, &op.decay, 4 * at.decay.1, at.decay.0 as usize + h as usize * gw, gw)?;
     same_root(rt)?;
     let dt = f32_weights(tier, &op.weights[3], r.dt, nv64 * gw as u64, h * gw as u64, gw as u64)?;
     let a = f32_weights(tier, &op.weights[4], r.a, nv64, h, 1)?;
@@ -291,7 +289,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     if !all_close(&g, &rec.g) {
         return Err(Fail::Mismatch);
     }
-    let (rt, gate) = chunk_values(&pshape, 2 * r.gate as u64 + 1, &op.gate, 4 * nv64 * hd64, h as usize * hd, hd)?;
+    let (rt, gate) = chunk_values(&pshape, 2 * r.gate as u64 + 1, &op.gate, 4 * at.gate.1, at.gate.0 as usize + h as usize * hd, hd)?;
     same_root(rt)?;
     let norm = f32_weights(tier, &op.weights[5], r.norm, hd64, 0, hd64)?;
     let oe = open_entry(tier, &op.out_entry, ll.proj as u64)?;
@@ -305,7 +303,7 @@ pub fn verify_recur_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, se
     if !b3_verify(&root_p, pshape.n_leaves, 2 * ll.proj as u64, blake3::hash(&op.out.bytes).as_bytes(), &op.out.leaf_path) {
         return Err(Fail::Trace);
     }
-    let (y, mut slack) = out_projection_input(&rec.o, &gate, &norm, eps, kda, ctx.recur_out_f16);
+    let (y, mut slack) = out_projection_input(&rec.o, &gate, &norm, eps, manifest::sigmoid_gate(r.kind), ctx.recur_out_f16);
     if ctx.recur_out_f16 {
         scale_slack(&op.out.bytes, lay, (nv64 * hd64) as usize, h as usize * hd / 32, &y, &mut slack).ok_or(Fail::Shape)?;
     }

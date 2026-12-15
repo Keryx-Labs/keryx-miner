@@ -159,6 +159,10 @@ pub enum LinkOpening {
     /// The slot of a block-residual layer, the states its mix reads (the blocks, then its input),
     /// the query row, the norm fragment, and the pass controller when the slot has one.
     Mix { layer: EntryOpening, states: Vec<MixState>, query: (EntryOpening, ChunkRange), norm: (EntryOpening, ChunkRange), ctrl: Option<Box<CtrlOpening>> },
+    /// The streams a gated hyper-connection down product reads, and the norm fragment.
+    HcgIn { layer: EntryOpening, src: HcSource, norm: (EntryOpening, ChunkRange) },
+    /// The streams a gated half reads and, per stream, the chunk of its gates and its norm fragment.
+    HcgPre { layer: EntryOpening, src: HcSource, gate: Vec<LeafChunk>, norm: EntryOpening, weights: Vec<ChunkRange> },
 }
 
 /// A state of a block-residual mix: a committed residual leaf, or the normed token embedding.
@@ -206,6 +210,19 @@ pub struct HcAdd {
     pub moe: Option<Box<HcMoe>>,
 }
 
+/// What a gated hyper-connection half adds to the drawn stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HcgAdd {
+    /// The chunk of the half's output at the same offset as the residual chunk.
+    pub o: LeafChunk,
+    /// The entry of the up product and the chunk of the down product output holding the stream weight.
+    pub up: EntryOpening,
+    pub inject: LeafChunk,
+    /// The routed experts of a MoE half, whose output adds to `o`, and the gate of `o`.
+    pub moe: Option<Box<HcMoe>>,
+    pub shexp_gate: Option<(EntryOpening, ChunkRange)>,
+}
+
 /// The routed experts of a hyper-connection MoE half, read from the router input as committed by
 /// the gate product of the experts.
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +264,7 @@ pub enum ResidAdd {
     Normed { y: LeafBytes, norm: (EntryOpening, ChunkRange) },
     Moe(Box<MoeAdd>),
     Hc(Box<HcAdd>),
+    Hcg(Box<HcgAdd>),
     /// The routed experts of a split FFN layer, whose scaled sum is committed on its own leaf.
     SplitMoe(Box<SplitMoe>),
     /// The two normed halves of a split FFN layer and its output norm.
@@ -560,6 +578,26 @@ impl W {
                 self.weights(base);
                 self.weights(norm);
             }
+            LinkOpening::HcgIn { layer, src, norm } => {
+                self.u8(9);
+                self.entry(layer);
+                self.hc_source(src);
+                self.weights(norm);
+            }
+            LinkOpening::HcgPre { layer, src, gate, norm, weights } => {
+                self.u8(10);
+                self.entry(layer);
+                self.hc_source(src);
+                self.u8(gate.len() as u8);
+                for c in gate {
+                    self.leaf_chunk(c);
+                }
+                self.entry(norm);
+                self.u8(weights.len() as u8);
+                for w in weights {
+                    self.range(w);
+                }
+            }
             LinkOpening::Engram { layer, prev, map, row } => {
                 self.u8(6);
                 self.entry(layer);
@@ -593,6 +631,19 @@ impl W {
                 }
             }
         }
+    }
+    fn hc_moe(&mut self, m: &HcMoe) {
+        self.leaf_bytes(&m.scores);
+        self.weights(&m.bias);
+        self.bytes32(&m.ids.chunk);
+        self.hashes(&m.ids.chunk_path);
+        self.u8(m.slots.len() as u8);
+        for c in &m.slots {
+            self.leaf_chunk(c);
+        }
+        self.weights(&m.router_row);
+        self.entry(&m.gate);
+        self.leaf_bytes(&m.x);
     }
     fn mix_states(&mut self, v: &[MixState]) {
         self.u8(v.len() as u8);
@@ -693,6 +744,26 @@ impl W {
                         self.weights(&m.router_row);
                         self.entry(&m.gate);
                         self.leaf_bytes(&m.x);
+                    }
+                    None => self.u8(0),
+                }
+            }
+            ResidAdd::Hcg(h) => {
+                self.u8(9);
+                self.leaf_chunk(&h.o);
+                self.entry(&h.up);
+                self.leaf_chunk(&h.inject);
+                match &h.moe {
+                    Some(m) => {
+                        self.u8(1);
+                        self.hc_moe(m);
+                    }
+                    None => self.u8(0),
+                }
+                match &h.shexp_gate {
+                    Some(g) => {
+                        self.u8(1);
+                        self.weights(g);
                     }
                     None => self.u8(0),
                 }
@@ -844,8 +915,24 @@ impl R<'_> {
                 };
                 LinkOpening::Mix { layer, states, query, norm, ctrl }
             }
+            9 => LinkOpening::HcgIn { layer: self.entry()?, src: self.hc_source()?, norm: self.weights()? },
+            10 => {
+                let (layer, src) = (self.entry()?, self.hc_source()?);
+                let n = self.u8()? as usize;
+                let gate = (0..n).map(|_| self.leaf_chunk()).collect::<Option<Vec<_>>>()?;
+                let norm = self.entry()?;
+                let n = self.u8()? as usize;
+                LinkOpening::HcgPre { layer, src, gate, norm, weights: (0..n).map(|_| self.range()).collect::<Option<Vec<_>>>()? }
+            }
             _ => return None,
         })
+    }
+    fn hc_moe(&mut self) -> Option<HcMoe> {
+        let (scores, bias) = (self.leaf_bytes()?, self.weights()?);
+        let ids = ExpertIds { chunk: self.bytes32()?, chunk_path: self.hashes()? };
+        let n = self.u8()? as usize;
+        let slots = (0..n).map(|_| self.leaf_chunk()).collect::<Option<Vec<_>>>()?;
+        Some(HcMoe { scores, bias, ids, slots, router_row: self.weights()?, gate: self.entry()?, x: self.leaf_bytes()? })
     }
     fn mix_states(&mut self) -> Option<Vec<MixState>> {
         let n = self.u8()? as usize;
@@ -949,6 +1036,20 @@ impl R<'_> {
                     norm: self.weights()?,
                     exp_scale: self.weights()?,
                 }))
+            }
+            9 => {
+                let (o, up, inject) = (self.leaf_chunk()?, self.entry()?, self.leaf_chunk()?);
+                let moe = match self.u8()? {
+                    0 => None,
+                    1 => Some(Box::new(self.hc_moe()?)),
+                    _ => return None,
+                };
+                let shexp_gate = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.weights()?),
+                    _ => return None,
+                };
+                ResidAdd::Hcg(Box::new(HcgAdd { o, up, inject, moe, shexp_gate }))
             }
             8 => ResidAdd::SplitOut(Box::new(SplitOut {
                 mlp: self.leaf_bytes()?,
@@ -2480,6 +2581,28 @@ pub struct EngramOpening {
     pub x: Vec<LeafChunk>,
     pub key: Vec<LeafChunk>,
     pub value: LeafChunk,
+    /// The rest of a lookup with a convolution: `kv` opens the key product, `gate` is empty.
+    pub ple: Option<Box<PleOpening>>,
+}
+
+/// Norms and convolution of an n-gram lookup on the drawn chunk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PleOpening {
+    /// Norms of the drawn stream for the key and the query, and of the drawn chunk for the
+    /// convolution input.
+    pub norms: Vec<(EntryOpening, ChunkRange)>,
+    /// Convolution taps of the chunk's channels.
+    pub conv: (EntryOpening, ChunkRange),
+    /// The positions the convolution reads, oldest first, the drawn one last.
+    pub taps: Vec<PleTap>,
+}
+
+/// Whole value output and stream gates of a position.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PleTap {
+    pub value: LeafBytes,
+    pub gates: LeafBytes,
+    pub pos_path: Vec<Hash>,
 }
 
 impl EngramOpening {
@@ -2501,6 +2624,17 @@ impl EngramOpening {
             }
         }
         w.leaf_chunk(&self.value);
+        if let Some(p) = &self.ple {
+            w.u8(p.norms.len() as u8);
+            p.norms.iter().for_each(|n| w.weights(n));
+            w.weights(&p.conv);
+            w.u8(p.taps.len() as u8);
+            for t in &p.taps {
+                w.leaf_bytes(&t.value);
+                w.leaf_bytes(&t.gates);
+                w.hashes(&t.pos_path);
+            }
+        }
         w.0
     }
 
@@ -2518,6 +2652,16 @@ impl EngramOpening {
         let nk = r.u8()? as usize;
         let key = (0..nk).map(|_| r.leaf_chunk()).collect::<Option<Vec<_>>>()?;
         let value = r.leaf_chunk()?;
-        (r.o == b.len()).then_some(EngramOpening { response_txid, pos_root, seq_root, layer, kv, gate, pos_path, dst, x, key, value })
+        let ple = if r.o == b.len() {
+            None
+        } else {
+            let n = r.u8()? as usize;
+            let norms = (0..n).map(|_| r.weights()).collect::<Option<Vec<_>>>()?;
+            let conv = r.weights()?;
+            let n = r.u8()? as usize;
+            let taps = (0..n).map(|_| Some(PleTap { value: r.leaf_bytes()?, gates: r.leaf_bytes()?, pos_path: r.hashes()? })).collect::<Option<Vec<_>>>()?;
+            Some(Box::new(PleOpening { norms, conv, taps }))
+        };
+        (r.o == b.len()).then_some(EngramOpening { response_txid, pos_root, seq_root, layer, kv, gate, pos_path, dst, x, key, value, ple })
     }
 }

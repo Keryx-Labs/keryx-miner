@@ -2321,7 +2321,7 @@ fn downgrade_after_oom(device_id: u32, failed_model: &[u8; 32], daa: u64) -> boo
     match pick {
         Some((tier, spec)) => {
             let gguf = crate::llm::gguf_path_for(spec).to_string_lossy().into_owned();
-            let Some(hw_tier) = crate::models::tier_from_index(tier) else { return false };
+            let Some(hw_tier) = crate::models::tier_from_index(tier, daa) else { return false };
             info!("PoM[gpu{}]: OOM on tier {} — downgrading to tier {} ({}).", device_id, failed_tier, tier, spec.name);
             if let Ok(mut mt) = mining_tiers().lock() {
                 if let Ok(mut dt) = device_tiers().lock() {

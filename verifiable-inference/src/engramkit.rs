@@ -16,7 +16,7 @@ pub fn links(map: &[u32], table: &[u8]) -> EngramLinks {
     let mut e = EngramLinks {
         module: 0, kv: 0, gate: 0, n_gram: 4, n_head: 2, head_dim: 32, table_type: crate::quant::IQ4_NL, table_root: rt_range_proof(&tl, 0, 1).0,
         table_chunks: tl.len() as u64, map_root: rt_range_proof(&ml, 0, 1).0, map_len: map.len() as u32, pad: 2, out_leaf: 0,
-        mult: [0; crate::manifest::ENGRAM_MAX_GRAM], primes: [0; crate::manifest::ENGRAM_MAX_COLS], offsets: [0; crate::manifest::ENGRAM_MAX_COLS],
+        mult: [0; crate::manifest::ENGRAM_MAX_GRAM], primes: [0; crate::manifest::ENGRAM_MAX_COLS], offsets: [0; crate::manifest::ENGRAM_MAX_COLS], ple: None,
     };
     e.mult[..4].copy_from_slice(&[76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391]);
     e.primes[..6].copy_from_slice(&[11, 13, 17, 19, 23, 29]);
@@ -52,7 +52,14 @@ pub struct LinkKit {
     pub pos_roots: Vec<Hash>,
 }
 
-fn ids_at(e: &EngramLinks, map: &[u32], tokens: &[u32], t: usize, unigram: bool) -> Vec<u32> {
+/// Table rows position `t` of `tokens` reads; of the token alone with `unigram`.
+pub fn ids_at(e: &EngramLinks, map: &[u32], tokens: &[u32], t: usize, unigram: bool) -> Vec<u32> {
+    if e.ple.is_some() {
+        let toks: Vec<u32> = (0..e.n_gram as usize).map_while(|s| t.checked_sub(s).map(|q| tokens[q])).take(if unigram { 1 } else { 4 }).collect();
+        let mut ids = crate::ple::token_ids(&toks, e.pad);
+        ids.resize(e.n_gram as usize, None);
+        return engram_rows(e, &ids).unwrap();
+    }
     let ids: Vec<Option<u32>> = (0..4).map(|s| if s > t || (unigram && s > 0) { None } else { map.get(tokens[t - s] as usize).copied() }).collect();
     engram_rows(e, &ids).unwrap()
 }
@@ -60,6 +67,12 @@ fn ids_at(e: &EngramLinks, map: &[u32], tokens: &[u32], t: usize, unigram: bool)
 /// One n-gram layer whose value product reads `COLS` table rows; with `unigram`, the input
 /// is built from the token alone (refused).
 pub fn build_link(unigram: bool) -> LinkKit {
+    build_link_with(unigram, None)
+}
+
+/// [`build_link`] for a lookup without token map, its product being the key one (`Some(false)`)
+/// or the value one (`Some(true)`).
+pub fn build_link_with(unigram: bool, ple: Option<bool>) -> LinkKit {
     let map: Vec<u32> = (0..16).map(|t| (t * 5 + 3) % 13).collect();
     let table: Vec<u8> = (0..ROWS * D / 32).flat_map(|r| {
         let mut b = crate::f16::from_f32(0.01 + 0.0005 * (r % 7) as f32).to_le_bytes().to_vec();
@@ -70,6 +83,11 @@ pub fn build_link(unigram: bool) -> LinkKit {
     e.head_dim = D as u32;
     e.primes[..COLS].copy_from_slice(&[31, 37, 29, 41, 23, 43]);
     e.offsets[..COLS].copy_from_slice(&[0, 31, 68, 97, 138, 161]);
+    if let Some(value) = ple {
+        // the end of sequence is token 9, the second of the sequence
+        (e.gate, e.map_len, e.map_root, e.pad) = (NONE, 0, [0; 32], 9);
+        (e.kv, e.ple) = (value as u32 * 7, Some(manifest::PleLinks { value: !value as u32 * 7, key_norm: 0, query_norm: 0, conv_norm: 0, conv: 0, conv_len: 4, dilation: 3, gates: 0 }));
+    }
     let rb = K / 32 * 34;
     let weights: Vec<u8> = (0..M).flat_map(|r| (0..K / 32).flat_map(move |b| {
         let mut blk = crate::f16::from_f32(0.0004).to_le_bytes().to_vec();
@@ -86,7 +104,9 @@ pub fn build_link(unigram: bool) -> LinkKit {
     let mut p0 = crate::testkit::serialize(&product);
     p0.extend_from_slice(&manifest::chain_bytes(&product.chain));
     product.chain = Chain::Layer(LayerLinks {
-        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: Some(e), looped: None, rel: None, split: None,
+        layer: 0, proj: 0, down: 0, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None,
+        hcg: ple.map(|_| manifest::HcgLinks { n_hc: 4, attn_down: 0, attn_up: 0, attn_norm: 0, ffn_down: 0, ffn_up: 0, ffn_norm: 0 }),
+        dsa: None, comp: None, engram: Some(e), looped: None, rel: None, split: None,
     });
     product.name = "blk.0".into();
     product.role = manifest::ROLE_LAYER;
@@ -98,7 +118,7 @@ pub fn build_link(unigram: bool) -> LinkKit {
         r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64,
         m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 2, n_products: 1,
     };
-    let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 1, embd_entry: 0, eps: 1e-6, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let tokens: Vec<u32> = (0..N as u32).map(|i| (i * 7 + 2) % 16).collect();
     let n_leaves = crate::chain::n_pos_leaves(1, 1, 0) as usize;
     let pos: Vec<(Vec<Vec<u8>>, Vec<Hash>)> = (0..N)
@@ -177,7 +197,7 @@ impl LinkKit {
                 PrevToken { tok, meta_path: b3_path(&self.pos[q].1, self.pos[q].1.len() - 1), pos_path: b3_path(&self.pos_roots, q) }
             })
             .collect();
-        let map = (0..=shifts).map(|s| self.map_chunk(if lie && s == 1 { prev[0].tok } else { self.tokens[t - s] })).collect();
+        let map = if self.e.ple.is_some() { 0..0 } else { 0..shifts + 1 }.map(|s| self.map_chunk(if lie && s == 1 { prev[0].tok } else { self.tokens[t - s] })).collect();
         (p, self.tokens[t], LinkOpening::Engram { layer: self.eo(1), prev, map, row: self.row_range(rows[col]) })
     }
 
@@ -244,7 +264,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     e.gate = 3;
     e.out_leaf = crate::chain::engram_leaf(1, 2, 0, 0, 0) as u32;
     let layer = |l: u32, eg: Option<EngramLinks>| {
-        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: eg, looped: None, rel: None, split: None })
+        Chain::Layer(LayerLinks { layer: l, proj: 0, down: 0, post_attn: R_NONE, post_ffn: R_NONE, scale: R_NONE, moe: None, attn: None, recur: None, hc: Some(hc), hcg: None, dsa: None, comp: None, engram: eg, looped: None, rel: None, split: None })
     };
     let entries = vec![
         entry("blk.1.engram_kv.weight", manifest::ROLE_PRODUCT, crate::quant::Q8_0, 512, (R_NHC + 1) * R_D, 0, Chain::None),
@@ -254,7 +274,7 @@ pub fn build_resid(fault: ResidFault) -> ResidKit {
     ];
     let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
     let tier = TierCtx { r_t: crate::merkle::rt_range_proof(&chunk_leaves, 0, 1).0, n_chunks: chunk_leaves.len() as u64, m_t: crate::merkle::rt_range_proof(&entry_leaves, 0, 1).0, n_entries: 4, n_products: 1 };
-    let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 1, n_moe_out: 0, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+    let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 1, n_moe_out: 0, n_layers: 2, layer_base: 1, embd_entry: 0, eps: 1e-20, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
     let n_leaves = crate::chain::n_pos_leaves(1, 2, 0) as usize + 1;
     let f = |v: &[f32]| v.iter().flat_map(|a| a.to_le_bytes()).collect::<Vec<u8>>();
     let rn = |v: &[f32]| {
@@ -321,6 +341,7 @@ impl ResidKit {
         let out = crate::chain::engram_leaf(1, 2, 0, 0, 0) as usize;
         let src = crate::chain::resid_leaf(1, 0, crate::chain::Resid::Out) as usize;
         EngramOpening {
+            ple: None,
             response_txid: [1; 32],
             pos_root: b3_root(&self.pos_roots),
             seq_root: [5; 32],

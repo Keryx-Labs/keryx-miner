@@ -138,7 +138,7 @@ pub(crate) fn verify_prefix_point_at(
         }
     };
     match &norm {
-        Some(n) if n.role != manifest::ROLE_NORM || n.wtype != 0 || n.k != first.k || n.n_exp != 1 || embd.k != first.k => return Err(Fail::Manifest),
+        Some(n) if n.role != manifest::ROLE_NORM || n.wtype != 0 || n.k != first.k || n.n_exp != 1 || !first.k.is_multiple_of(embd.k) => return Err(Fail::Manifest),
         None if !first.k.is_multiple_of(embd.k) => return Err(Fail::Manifest),
         _ => {}
     }

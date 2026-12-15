@@ -15,6 +15,9 @@ pub mod engram;
 pub mod engramkit;
 #[cfg(any(test, feature = "testkit"))]
 pub mod chainkit;
+pub mod hcg;
+#[cfg(any(test, feature = "testkit"))]
+pub mod hcgkit;
 #[cfg(any(test, feature = "testkit"))]
 pub mod hckit;
 pub mod dot;
@@ -26,8 +29,10 @@ mod iq3;
 pub mod manifest;
 pub mod merkle;
 pub mod opening;
+pub mod ple;
 pub mod prefix;
 pub mod q8;
+pub mod qsa;
 pub mod quant;
 pub mod recur;
 pub mod seq;

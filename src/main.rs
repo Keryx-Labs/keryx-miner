@@ -449,9 +449,10 @@ fn check_gpu_power_limit(tier: keryx_miner::models::Tier) {
 /// against the staged lineup's models (`spec_for_tier`).
 fn pom_tier_ladder() -> &'static [(keryx_miner::models::Tier, u64)] {
     &[
-        (keryx_miner::models::Tier::Max, 135_000),
-        (keryx_miner::models::Tier::VeryUltra, 93_000),
-        (keryx_miner::models::Tier::Ultra, 76_000),
+        (keryx_miner::models::Tier::VeryMax, 135_000),
+        (keryx_miner::models::Tier::Max, 93_000),
+        (keryx_miner::models::Tier::VeryUltra, 76_000),
+        (keryx_miner::models::Tier::Ultra, 44_000),
         (keryx_miner::models::Tier::VeryHigh, 28_000),
         (keryx_miner::models::Tier::High, 22_000),
         (keryx_miner::models::Tier::Default, 15_000),
@@ -472,10 +473,11 @@ fn tier_flag(t: keryx_miner::models::Tier) -> &'static str {
         Ultra => "--ultra",
         VeryUltra => "--very-ultra",
         Max => "--max",
+        VeryMax => "--very-max",
     }
 }
 
-/// Ordinal rank of a tier (VeryLight=0 … Max=7), for the "≤ ceiling" comparison.
+/// Ordinal rank of a tier (VeryLight=0 … VeryMax=8), for the "≤ ceiling" comparison.
 fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
     use keryx_miner::models::Tier::*;
     match t {
@@ -487,6 +489,7 @@ fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
         Ultra => 5,
         VeryUltra => 6,
         Max => 7,
+        VeryMax => 8,
     }
 }
 
@@ -502,6 +505,7 @@ fn parse_tier_name(s: &str) -> Option<keryx_miner::models::Tier> {
         "ultra" => Some(Tier::Ultra),
         "very-ultra" | "veryultra" | "very_ultra" => Some(Tier::VeryUltra),
         "max" => Some(Tier::Max),
+        "very-max" | "verymax" | "very_max" => Some(Tier::VeryMax),
         _ => None,
     }
 }
@@ -594,7 +598,7 @@ fn assign_pom_tiers(
                 continue;
             }
             Some(None) => log::warn!(
-                "PoM: GPU {}: --force-model entry unrecognised — using auto (names: very-light|light|default|high|very-high|ultra|very-ultra|max).",
+                "PoM: GPU {}: --force-model entry unrecognised — using auto (names: very-light|light|default|high|very-high|ultra|very-ultra|max|very-max).",
                 id
             ),
             None => {}
@@ -1271,7 +1275,8 @@ async fn run() -> Result<(), Error> {
     // mines AND serves exactly ONE model (1 GPU = 1 tier); multi-tier coverage is a network
     // property, not a per-GPU one.
     //   --very-light → tier 0, --light → 1, (no flag) → 2, --high → 3, --very-high → 4,
-    //   --ultra → 5, --very-ultra → 6, --max → 7 (models per era in `models.rs`).
+    //   --ultra → 5, --very-ultra → 6, --max → 7, --very-max → 8 from First Contact (models per era
+    //   in `models.rs`; before it --ultra mines tier 4 and the larger classes the tier below).
 
     // Per-card tier overrides (--force-model, CUDA-driver order). Parsed once here — the power
     // warning below and the per-GPU assignment both need them.
@@ -1285,30 +1290,24 @@ async fn run() -> Result<(), Error> {
     }
 
 
-    let tier = if opt.max {
-        info!("--max mode: tier 7 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::Max).dir_name);
-        keryx_miner::models::Tier::Max
-    } else if opt.very_ultra {
-        info!("--very-ultra mode: tier 6 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::VeryUltra).dir_name);
-        keryx_miner::models::Tier::VeryUltra
-    } else if opt.ultra {
-        info!("--ultra mode: tier 5 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::Ultra).dir_name);
-        keryx_miner::models::Tier::Ultra
-    } else if opt.very_high {
-        info!("--very-high mode: tier 4 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::VeryHigh).dir_name);
-        keryx_miner::models::Tier::VeryHigh
-    } else if opt.high {
-        info!("--high mode: tier 3 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::High).dir_name);
-        keryx_miner::models::Tier::High
-    } else if opt.light {
-        info!("--light mode: tier 1 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::Light).dir_name);
-        keryx_miner::models::Tier::Light
-    } else if opt.very_light {
-        info!("--very-light mode: tier 0 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::VeryLight).dir_name);
-        keryx_miner::models::Tier::VeryLight
-    } else {
-        info!("default mode: tier 2 — mines {} under PoM.", keryx_miner::models::spec_for_tier(keryx_miner::models::Tier::Default).dir_name);
-        keryx_miner::models::Tier::Default
+    let tier = {
+        use keryx_miner::models::Tier;
+        let (flag, tier) = [
+            (opt.very_max, "--very-max", Tier::VeryMax),
+            (opt.max, "--max", Tier::Max),
+            (opt.very_ultra, "--very-ultra", Tier::VeryUltra),
+            (opt.ultra, "--ultra", Tier::Ultra),
+            (opt.very_high, "--very-high", Tier::VeryHigh),
+            (opt.high, "--high", Tier::High),
+            (opt.light, "--light", Tier::Light),
+            (opt.very_light, "--very-light", Tier::VeryLight),
+        ]
+        .into_iter()
+        .find(|(on, _, _)| *on)
+        .map_or(("default", Tier::Default), |(_, f, t)| (f, t));
+        let index = keryx_miner::models::lineup_index(tier, keryx_miner::models::staging_daa());
+        info!("{} mode: tier {} — mines {} under PoM.", flag, index, keryx_miner::models::spec_for_tier(tier).dir_name);
+        tier
     };
     // Per-GPU PoM assignment: each CUDA device mines the highest tier ≤ the flag ceiling that its
     // VRAM holds (small cards downgrade instead of failing; big cards are not pushed past the

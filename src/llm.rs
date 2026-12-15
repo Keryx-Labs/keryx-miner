@@ -275,7 +275,7 @@ fn ensure_companion(spec: &ModelSpec, gguf: &Path) -> Result<()> {
         }
     }
     let (body, table) = (gguf.to_str().ok_or_else(|| anyhow!("non-UTF-8 model path"))?, path.to_str().ok_or_else(|| anyhow!("non-UTF-8 table path"))?);
-    let root = crate::trace_dsv41::register_engram(body, table, spec.model_id).map_err(|e| anyhow!("n-gram tables of '{}': {e}", spec.name))?;
+    let root = crate::trace_dsv41::register_engram(body, table, spec.model_id, c.token_map_arch).map_err(|e| anyhow!("n-gram tables of '{}': {e}", spec.name))?;
     if root != c.root {
         return Err(anyhow!("n-gram tables of '{}' at {} do not match their pinned root", spec.name, path.display()));
     }
@@ -398,16 +398,25 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
         ),
         // Inkling 2: the effort message follows the system turns; the answer is forced to open as
         // text, which skips the thinking block (the effort alone only shortens it).
-        "inkling-2-mini" => format!(
+        "inkling-2-mini" | "inkling-2-mini-q6k" => format!(
             "<|message_system|><|content_text|>{}<|end_message|>\
              <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
              <|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" => format!(
+        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" | "gemma-4-26b-a4b-iq3m" => format!(
             "<|turn>system\n{}<turn|>\n\
              <|turn>user\n{}<turn|>\n\
              <|turn>model\n<|channel>thought\n<channel|>",
+            SYSTEM_PROMPT_NEXT, prompt
+        ),
+        // Qwen 4: thinking off is the effort system turn plus a closed think block. The request
+        // system turn comes first, where the trace prefix expects it.
+        "qwen4-35b-a3b" => format!(
+            "<|im_start|>system\n{}<|im_end|>\n\
+             <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>user\n{}<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
         "kimi-linear-48b" => format!(
@@ -443,6 +452,16 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),
+        "qwen4-35b-a3b" => (
+            "<|im_start|>system\nRequest id:".to_string(),
+            format!(
+                "\n{}<|im_end|>\n\
+                 <|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+                 <|im_start|>user\n{}<|im_end|>\n\
+                 <|im_start|>assistant\n<think></think>",
+                SYSTEM_PROMPT_NEXT, prompt
+            ),
+        ),
         "ling-3.2-air" => (
             "<role>SYSTEM</role>Request id:".to_string(),
             format!(
@@ -454,7 +473,7 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
             "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>Request id:".to_string(),
             format!("\n{}<|user|>{}<|assistant|><think></think>", SYSTEM_PROMPT_NEXT, prompt),
         ),
-        "inkling-2-mini" => (
+        "inkling-2-mini" | "inkling-2-mini-q6k" => (
             "<|message_system|><|content_text|>Request id:".to_string(),
             format!(
                 "\n{}<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
@@ -462,7 +481,7 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),
-        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" => (
+        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" | "gemma-4-26b-a4b-iq3m" => (
             "<|turn>system\nRequest id:".to_string(),
             format!(
                 "\n{}<turn|>\n\
@@ -962,6 +981,8 @@ struct Traced {
     chain: bool,
     /// Sequence leaves and the attention rule's manifest (with `chain`).
     attention: bool,
+    /// Most prompt tokens to read; the prompt is cut to fit.
+    read_cap: Option<u32>,
 }
 
 /// A generated answer and, when the tier is audited, the trace an opening needs.
@@ -987,9 +1008,10 @@ pub fn load_and_run_traced_inference(
     request_hash: &[u8; 32],
     chain: bool,
     attention: bool,
+    read_cap: Option<u32>,
 ) -> Option<Generated> {
     let Some(tier) = crate::trace::slot(model_id, tier) else { return run_inference(model_id, prompt, max_tokens, None) };
-    run_inference(model_id, prompt, max_tokens, Some(Traced { tier, prompt_len, request_hash: *request_hash, chain, attention: chain && attention }))
+    run_inference(model_id, prompt, max_tokens, Some(Traced { tier, prompt_len, request_hash: *request_hash, chain, attention: chain && attention, read_cap }))
 }
 
 /// A traced tier that cannot be served as the consensus requires stops the miner.
@@ -1001,7 +1023,7 @@ fn fatal(detail: &str) -> ! {
 /// The answer without the turn-closing marker a model emits before its end-of-generation token.
 fn strip_turn_end(name: &str, mut text: String) -> String {
     let marker = match name {
-        "inkling-2-mini" => "<|end_message|>",
+        "inkling-2-mini" | "inkling-2-mini-q6k" => "<|end_message|>",
         _ => return text,
     };
     let kept = text.trim_end().strip_suffix(marker).map(str::len);
@@ -1400,7 +1422,7 @@ fn open_engram(
     let rec = &trace.record;
     let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
     let d = draw_engram(m, rec, seed).ok_or("no n-gram draw")?;
-    let caps = replay_captures_all(gguf, dev_id, m, trace, &d.captures(m.n_products as u64))?;
+    let caps = replay_captures_all(gguf, dev_id, m, trace, &d.captures(m.n_products as u64, &m.chain.ok_or("no chain context")?))?;
     let op = engram_opening(m, rec, seq, index, &d, &caps, response_txid)?;
     let ctx = m.chain.ok_or("no stage-2 context")?;
     keryx_verifiable_inference::engram::verify_engram_point(&m.tier_ctx(index), &ctx, &crate::trace_seq::seq_response_ctx(rec, seq), seed, &op)
@@ -1647,7 +1669,7 @@ fn decision_self_check(
     };
     let plain = req.encode();
     let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
-    let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention };
+    let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention, read_cap: None };
     let (answer, trace) = run_decision(gguf, dev_id, &decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
     let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
     let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
@@ -1760,7 +1782,7 @@ fn run_decision_request(spec: &ModelSpec, prompt: &str, traced: Option<Traced>) 
 /// The traced decision of a request: its answer plaintext and the trace committing to it.
 fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Vec<u8>, crate::trace::ResponseTrace), crate::llama_engine::GenError> {
     use crate::llama_engine::{trace_decision, trace_labels, GenError};
-    use keryx_verifiable_inference::decision::{kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
+    use keryx_verifiable_inference::decision::{cerno_segments, kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
     let fail = |s: &str| GenError::Failed(s.to_string());
     let dev = dev_id as usize;
     let plain = hex::decode(prompt).map_err(|_| fail("decision prompt is not hex"))?;
@@ -1779,7 +1801,8 @@ fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Ve
         if n > codes.len() {
             return Err(fail("more options than label codes"));
         }
-        let tokens = render_segments(gguf, dev, pplx_segments(&req, &codes[..n]), &prefix, pctx.offset)?;
+        let render = if t.tier == crate::trace::CERNO_SLOT { cerno_segments } else { pplx_segments };
+        let tokens = render_segments(gguf, dev, render(&req, &codes[..n]), &prefix, pctx.offset)?;
         if !fits(&tokens) {
             return Err(fail("the rendered prompt does not fit the decision shape"));
         }
@@ -1918,6 +1941,25 @@ fn head_tail_cut(prompt: &str, cap: usize) -> Option<String> {
     Some(if cap < SEP.len() { String::new() } else { format!("{}{SEP}{}", &prompt[..head], &prompt[tail..]) })
 }
 
+/// `prompt` cut by [`head_tail_cut`] to at most `cap` tokens of the engine's tokenizer; `None`
+/// when it already fits.
+fn cut_to_tokens(gguf: &str, gpu: usize, prompt: &str, cap: u32) -> Option<String> {
+    let fits = |s: &str| crate::llama_engine::tokenize(gguf, gpu, s, false).is_ok_and(|t| t.len() <= cap as usize);
+    if fits(prompt) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, prompt.len());
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if head_tail_cut(prompt, mid).is_some_and(|c| fits(&c)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(head_tail_cut(prompt, lo).unwrap_or_default())
+}
+
 thread_local! {
     static LAST_FAILURE_TRANSIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1943,6 +1985,16 @@ fn run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usize, traced: O
         return None;
     };
     let traced = traced.filter(|t| arm_trace(spec, &gguf, dev_id, t.tier, t.chain, t.attention));
+    let prompt = match traced.and_then(|t| t.read_cap) {
+        Some(cap) => match cut_to_tokens(&gguf, dev_id as usize, prompt.as_ref(), cap) {
+            Some(cut) => {
+                log::warn!("LlmEngine '{}': prompt past its announced {} tokens — reading {} of its {} bytes", spec.name, cap, cut.len(), prompt.len());
+                std::borrow::Cow::Owned(cut)
+            }
+            None => prompt,
+        },
+        None => prompt,
+    };
     let plan = match traced.as_ref() {
         Some(t) => {
             let m = if t.attention {
@@ -2008,7 +2060,7 @@ fn run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usize, traced: O
 
     let mut outcome = attempt(prompt.as_ref());
     if let (Err(crate::llama_engine::GenError::PromptTooLong(_)), Some(t)) = (&outcome, traced.as_ref()) {
-        let cap = prompt_budget(spec.ctx_floor, max_tokens);
+        let cap = prompt_budget(crate::models::ctx_window(spec).0, max_tokens);
         if t.prompt_len as usize <= cap {
             if let Some(cut) = head_tail_cut(prompt.as_ref(), cap) {
                 log::warn!("LlmEngine '{}': prompt too long — retrying with {} of its {} bytes", spec.name, cut.len(), prompt.len());
@@ -2158,7 +2210,10 @@ pub fn open_trace(
     }
     let index = weight_index(spec, &gguf)?;
     if chain {
-        let m = if attention { TierManifest::for_attn(tier)? } else { TierManifest::for_chain(tier)? };
+        let mut m = if attention { TierManifest::for_attn(tier)? } else { TierManifest::for_chain(tier)? };
+        if let Some(c) = &mut m.chain {
+            c.output_role_feed = accepted_daa >= crate::pom::h19_activation_daa();
+        }
         let (_, pctx) = crate::trace::chain_ctx(tier)?;
         return match open_pieces(&gguf, dev_id, &m, &pctx, trace, seed, request_hash, response_txid, &index, crate::trace::decision_ctx(tier)) {
             Ok(bodies) => Some(crate::trace_seq::bundle(&bodies)),
@@ -2298,7 +2353,11 @@ mod tests {
     #[test]
     fn context_floors_mirror_the_node() {
         for m in crate::models::REGISTRY {
-            let expected = if m.name == "qwen3.5-9b-abliterated" { 8_192 } else { 32_768 };
+            let expected = match crate::models::H19_MODELS.iter().find(|(h, _)| h.model_id == m.model_id) {
+                Some((_, t)) => crate::models::CONTEXT_FLOORS_H19[*t as usize],
+                None if m.name == "qwen3.5-9b-abliterated" => 8_192,
+                None => 32_768,
+            };
             assert_eq!(m.ctx_floor, expected, "{}", m.name);
         }
     }
@@ -2373,7 +2432,7 @@ mod tests {
         use crate::trace::{chain_ctx, prefix_tokens, ResponseTrace, SeqTrace, TierManifest, TraceRecord};
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
-        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).or_else(|| crate::models::H19_MODELS.iter().find(|(m, _)| m.model_id == spec.model_id).map(|(_, t)| *t)).expect("tiered model");
         let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_attn(tier).expect("attention manifest");
         let ctx = m.chain.unwrap();
@@ -2441,7 +2500,7 @@ mod tests {
         use crate::trace::{decision_ctx, TierManifest};
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
-        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).or_else(|| crate::models::H19_MODELS.iter().find(|(m, _)| m.model_id == spec.model_id).map(|(_, t)| *t)).expect("tiered model");
         let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let dctx = decision_ctx(tier).expect("decision model");
         llama_engine::ensure_loaded(&gguf, 0).unwrap();
@@ -2475,7 +2534,7 @@ mod tests {
         use crate::trace::{chain_ctx, draw_chain, prefix_tokens, verify_chain_opening, ResponseTrace, TierManifest, TraceRecord};
         let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
         let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
-        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+        let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).or_else(|| crate::models::H19_MODELS.iter().find(|(m, _)| m.model_id == spec.model_id).map(|(_, t)| *t)).expect("tiered model");
         let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
         let m = TierManifest::for_chain(tier).expect("stage-2 manifest");
         let (ctx, pctx) = chain_ctx(tier).expect("stage-2 context");

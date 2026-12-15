@@ -1127,6 +1127,7 @@ impl StratumHandler {
                         &request_hash,
                         chain,
                         attention,
+                        None,
                     ) else {
                         warn!("AI request {}: traced inference failed — no answer", request.task_id);
                         if let Some(line) = request.refusal("inference failed") {

@@ -78,6 +78,21 @@ pub const LINK_HEAD_GATED: u8 = 27;
 /// streams of the last layer, `pre` from its FFN mix, product `src`.
 pub const LINK_HC_HEAD_PRE: u8 = 28;
 
+/// Input of the down product of a gated hyper-connection half: the streams, each RMS-normed, times
+/// the stream norm weights `norm`.
+pub const LINK_HCG_ATTN_IN: u8 = 29;
+pub const LINK_HCG_FFN_IN: u8 = 30;
+/// The same for the output mix, over the streams of the last layer.
+pub const LINK_HCG_HEAD_IN: u8 = 31;
+/// Input of an up product: `silu(y / n)` with `y` the first outputs of the down product `src`, `n` =
+/// the field `norm`, the stream count.
+pub const LINK_HCG_UP: u8 = 32;
+/// First input of a half: the mean over the streams of the normed stream times the sigmoid of its
+/// gate, the output of the up product `src`.
+pub const LINK_HCG_ATTN_PRE: u8 = 33;
+pub const LINK_HCG_FFN_PRE: u8 = 34;
+pub const LINK_HCG_HEAD_PRE: u8 = 35;
+
 const TAG_NONE: u8 = 0;
 const TAG_PRODUCT: u8 = 1;
 const TAG_LAYER: u8 = 2;
@@ -134,6 +149,15 @@ pub const fn gating_groups(gating: u32) -> (u32, u32) {
     ((gating >> 16) & 0xff, gating >> 24)
 }
 const TAG_SPLIT_FFN: u8 = 22;
+/// A layer of gated hyper-connection streams, wrapping its residual links.
+const TAG_HCG: u8 = 23;
+const HCG_FIELDS: usize = 7;
+/// [`TAG_DSA`] with pools keyed by the mean of their members.
+const TAG_QSA: u8 = 24;
+const QSA_FIELDS: usize = 11;
+/// [`TAG_ENGRAM`] with separate key and value products and a convolution.
+const TAG_PLE: u8 = 25;
+const PLE_FIELDS: usize = 8;
 /// Fields of a split FFN descriptor.
 pub const SPLIT_FFN_FIELDS: usize = 3;
 
@@ -159,6 +183,7 @@ pub struct LayerLinks {
     pub attn: Option<AttnLinks>,
     pub recur: Option<RecurLinks>,
     pub hc: Option<HcLinks>,
+    pub hcg: Option<HcgLinks>,
     pub dsa: Option<DsaLinks>,
     pub comp: Option<CompLinks>,
     pub engram: Option<EngramLinks>,
@@ -379,6 +404,37 @@ pub struct EngramLinks {
     pub mult: [u64; ENGRAM_MAX_GRAM],
     pub primes: [u32; ENGRAM_MAX_COLS],
     pub offsets: [u32; ENGRAM_MAX_COLS],
+    /// Lookup with its own key and value products and a causal convolution; there is no token map:
+    /// `pad` is the end-of-sequence token, which hides the tokens before it.
+    pub ple: Option<PleLinks>,
+}
+
+/// Rest of an n-gram lookup whose value also joins the streams through a dilated convolution.
+/// Product `kv` of the [`EngramLinks`] gives one key per stream, `gate` is unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PleLinks {
+    pub value: u32,
+    /// Stream norm entries of the key, the streams and the convolution input.
+    pub key_norm: u32,
+    pub query_norm: u32,
+    pub conv_norm: u32,
+    /// Convolution entry: `conv_len` taps per channel, `dilation` positions apart.
+    pub conv: u32,
+    pub conv_len: u32,
+    pub dilation: u32,
+    /// Selection leaf holding the gate of each stream.
+    pub gates: u32,
+}
+
+impl PleLinks {
+    fn fields(&self) -> [u32; PLE_FIELDS] {
+        [self.value, self.key_norm, self.query_norm, self.conv_norm, self.conv, self.conv_len, self.dilation, self.gates]
+    }
+
+    fn from_fields(f: [u32; PLE_FIELDS]) -> Option<Self> {
+        let [value, key_norm, query_norm, conv_norm, conv, conv_len, dilation, gates] = f;
+        ((1..=8).contains(&conv_len) && (1..=16).contains(&dilation)).then_some(Self { value, key_norm, query_norm, conv_norm, conv, conv_len, dilation, gates })
+    }
 }
 
 impl EngramLinks {
@@ -414,7 +470,7 @@ impl EngramLinks {
         let mut e = EngramLinks {
             module: u(0)?, kv: u(4)?, gate: u(8)?, n_gram: u(12)?, n_head: u(16)?, head_dim: u(20)?, table_type: u(24)?, table_root: h(28)?,
             table_chunks: u64::from_le_bytes(b.get(60..68)?.try_into().ok()?), map_root: h(68)?, map_len: u(100)?, pad: u(104)?, out_leaf: u(108)?,
-            mult: [0; ENGRAM_MAX_GRAM], primes: [0; ENGRAM_MAX_COLS], offsets: [0; ENGRAM_MAX_COLS],
+            mult: [0; ENGRAM_MAX_GRAM], primes: [0; ENGRAM_MAX_COLS], offsets: [0; ENGRAM_MAX_COLS], ple: None,
         };
         let (g, c) = (e.n_gram as usize, e.n_cols());
         if !(2..=ENGRAM_MAX_GRAM).contains(&g) || c == 0 || c > ENGRAM_MAX_COLS {
@@ -529,6 +585,18 @@ pub struct DsaLinks {
     pub ape: u32,
     /// Key norm epsilon (f32 bits).
     pub k_eps: u32,
+    /// Pools keyed by the plain mean of their members (no gate, head weight, bias nor pool bias).
+    pub mean: Option<MeanPool>,
+}
+
+/// Norm and rotation of an indexer whose pool key is `rope(rms_norm(mean(k)) * k_norm)` at the
+/// first member and whose query heads are `rope(rms_norm(q) * q_norm)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeanPool {
+    pub q_norm: u32,
+    pub n_rot: u32,
+    /// f32 bits.
+    pub rope_base: u32,
 }
 
 impl DsaLinks {
@@ -537,7 +605,16 @@ impl DsaLinks {
     }
 
     fn from_fields(f: [u32; DSA_FIELDS]) -> Self {
-        Self { sel: f[0], kpool: f[1], n_top: f[2], tail: f[3], iq: f[4], ik: f[5], ig: f[6], w: f[7], k_norm: f[8], k_bias: f[9], ape: f[10], k_eps: f[11] }
+        Self { sel: f[0], kpool: f[1], n_top: f[2], tail: f[3], iq: f[4], ik: f[5], ig: f[6], w: f[7], k_norm: f[8], k_bias: f[9], ape: f[10], k_eps: f[11], mean: None }
+    }
+
+    fn mean_fields(&self, m: &MeanPool) -> [u32; QSA_FIELDS] {
+        [self.sel, self.kpool, self.n_top, self.tail, self.iq, self.ik, self.k_norm, self.k_eps, m.q_norm, m.n_rot, m.rope_base]
+    }
+
+    fn from_mean_fields(f: [u32; QSA_FIELDS]) -> Self {
+        let [sel, kpool, n_top, tail, iq, ik, k_norm, k_eps, q_norm, n_rot, rope_base] = f;
+        Self { sel, kpool, n_top, tail, iq, ik, ig: NONE, w: NONE, k_norm, k_bias: NONE, ape: NONE, k_eps, mean: Some(MeanPool { q_norm, n_rot, rope_base }) }
     }
 }
 
@@ -611,6 +688,38 @@ impl HcLinks {
             prev_scale: [0; 3],
             prev_base: NONE,
         }
+    }
+}
+
+/// Gated hyper-connection mixes of a layer: each half reads the gated mean of its `n_hc` normed
+/// streams, and adds its output to stream `s` times `2 sigmoid(y[rank + s] / n_hc)`, `y` the output
+/// of the down product (`rank` inputs of the up product, then one value per stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HcgLinks {
+    pub n_hc: u32,
+    /// Down and up products and stream norm entry of the attention half.
+    pub attn_down: u32,
+    pub attn_up: u32,
+    pub attn_norm: u32,
+    /// The same of the FFN half.
+    pub ffn_down: u32,
+    pub ffn_up: u32,
+    pub ffn_norm: u32,
+}
+
+impl HcgLinks {
+    fn fields(&self) -> [u32; HCG_FIELDS] {
+        [self.n_hc, self.attn_down, self.attn_up, self.attn_norm, self.ffn_down, self.ffn_up, self.ffn_norm]
+    }
+
+    fn from_fields(f: [u32; HCG_FIELDS]) -> Self {
+        let [n_hc, attn_down, attn_up, attn_norm, ffn_down, ffn_up, ffn_norm] = f;
+        Self { n_hc, attn_down, attn_up, attn_norm, ffn_down, ffn_up, ffn_norm }
+    }
+
+    /// Down product, up product and norm entry of a half.
+    pub fn half(&self, attn: bool) -> (u32, u32, u32) {
+        if attn { (self.attn_down, self.attn_up, self.attn_norm) } else { (self.ffn_down, self.ffn_up, self.ffn_norm) }
     }
 }
 
@@ -713,11 +822,19 @@ pub const RECUR_KDA: u32 = 1;
 pub const RECUR_KDA_BOUNDED: u32 = 2;
 /// [`RECUR_KDA_BOUNDED`] with a positive decay scale: `KDA_GATE_LOWER_BOUND * sigmoid(a x)`.
 pub const RECUR_KDA_BOUNDED_POS: u32 = 3;
+/// [`RECUR_GDA`] with a sigmoid output gate and merged products: the gate rows follow the value
+/// rows of one product, the decay rows the write strength rows of another.
+pub const RECUR_GDA_PACKED: u32 = 4;
 pub const KDA_GATE_LOWER_BOUND: f64 = -5.0;
 
 /// Whether a recurrent kind is known.
 pub fn recur_kind_known(kind: u32) -> bool {
-    matches!(kind, RECUR_GDA | RECUR_KDA | RECUR_KDA_BOUNDED | RECUR_KDA_BOUNDED_POS)
+    matches!(kind, RECUR_GDA | RECUR_KDA | RECUR_KDA_BOUNDED | RECUR_KDA_BOUNDED_POS | RECUR_GDA_PACKED)
+}
+
+/// Whether the output gate of a recurrent kind is a sigmoid, not a SiLU.
+pub fn sigmoid_gate(kind: u32) -> bool {
+    per_key_decay(kind) || kind == RECUR_GDA_PACKED
 }
 
 /// Whether a recurrent kind decays per key dimension, not per head.
@@ -758,10 +875,35 @@ pub struct RecurLinks {
     pub conv_len: u32,
 }
 
+/// Where the values of a recurrent layer are in the outputs of its products, in values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecurOutputs {
+    /// Outputs of the products feeding the convolutions.
+    pub qkv: u64,
+    /// First gate value, and outputs of the gate product.
+    pub gate: (u64, u64),
+    pub beta: u64,
+    /// First decay value, and outputs of the decay product.
+    pub decay: (u64, u64),
+}
+
 /// Fields of a recurrent descriptor.
 pub const RECUR_FIELDS: usize = 19;
 
 impl RecurLinks {
+    /// Output layout of the layer's products; `None` when a merged layer names separate products.
+    pub fn outputs(&self) -> Option<RecurOutputs> {
+        let (hd, nv, nk) = (self.head_dim as u64, self.n_v_heads as u64, self.n_k_heads as u64);
+        let z = nv * hd;
+        if self.kind == RECUR_GDA_PACKED {
+            let qkv = (2 * nk + nv) * hd;
+            let merged = self.q == self.k && self.k == self.v && self.v == self.gate && self.beta == self.decay;
+            return merged.then_some(RecurOutputs { qkv: qkv + z, gate: (qkv, qkv + z), beta: 2 * nv, decay: (nv, 2 * nv) });
+        }
+        let kda = per_key_decay(self.kind);
+        Some(RecurOutputs { qkv: if kda { z } else { (2 * nk + nv) * hd }, gate: (0, z), beta: nv, decay: (0, if kda { z } else { nv }) })
+    }
+
     fn fields(&self) -> [u32; RECUR_FIELDS] {
         [
             self.kind, self.slot, self.n_v_heads, self.n_k_heads, self.head_dim, self.q, self.k, self.v, self.conv_q, self.conv_k,
@@ -813,6 +955,19 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                 _ => None,
             }
         }
+        Some(&TAG_PLE) => {
+            let mut f = [0u32; PLE_FIELDS];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = u32a(1 + 4 * i)?;
+            }
+            let at = 1 + 4 * PLE_FIELDS;
+            let (e, n) = EngramLinks::parse(b.get(at..)?)?;
+            let e = EngramLinks { ple: Some(PleLinks::from_fields(f)?), ..e };
+            match parse_chain(b.get(at + n..)?)? {
+                (Chain::Layer(l), len) if l.engram.is_none() && l.hcg.is_some() && e.map_len == 0 && e.gate == NONE => Some((Chain::Layer(LayerLinks { engram: Some(e), ..l }), at + n + len)),
+                _ => None,
+            }
+        }
         Some(&TAG_COMP) => {
             let mut f = [0u32; COMP_FIELDS];
             for (i, v) in f.iter_mut().enumerate() {
@@ -835,6 +990,19 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
             match parse_chain(b.get(head..)?)? {
                 (Chain::Layer(l), len) if l.dsa.is_none() && l.hc.is_none() && l.attn.is_some() => {
                     Some((Chain::Layer(LayerLinks { dsa: Some(DsaLinks::from_fields(f)), ..l }), head + len))
+                }
+                _ => None,
+            }
+        }
+        Some(&TAG_QSA) => {
+            let mut f = [0u32; QSA_FIELDS];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = u32a(1 + 4 * i)?;
+            }
+            let head = 1 + 4 * QSA_FIELDS;
+            match parse_chain(b.get(head..)?)? {
+                (Chain::Layer(l), len) if l.dsa.is_none() && l.hc.is_none() && l.hcg.is_none() && l.attn.is_some() => {
+                    Some((Chain::Layer(LayerLinks { dsa: Some(DsaLinks::from_mean_fields(f)), ..l }), head + len))
                 }
                 _ => None,
             }
@@ -902,6 +1070,21 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                 _ => None,
             }
         }
+        Some(&TAG_HCG) => {
+            let mut f = [0u32; HCG_FIELDS];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = u32a(1 + 4 * i)?;
+            }
+            let head = 1 + 4 * HCG_FIELDS;
+            match parse_chain(b.get(head..)?)? {
+                (Chain::Layer(l), len)
+                    if l.hcg.is_none() && l.hc.is_none() && l.looped.is_none() && l.engram.is_none() && l.post_attn == NONE && l.post_ffn == NONE && l.scale == NONE && (2..=16).contains(&f[0]) =>
+                {
+                    Some((Chain::Layer(LayerLinks { hcg: Some(HcgLinks::from_fields(f)), ..l }), head + len))
+                }
+                _ => None,
+            }
+        }
         Some(&TAG_HC) => {
             let mut f = [0u32; HC_FIELDS];
             for (i, v) in f.iter_mut().enumerate() {
@@ -965,7 +1148,7 @@ fn parse_chain(b: &[u8]) -> Option<(Chain, usize)> {
                     moe,
                     attn,
                     recur,
-                    hc: None,
+                    hc: None, hcg: None,
                     dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
                 }),
                 base + if attn.is_some() { 4 * ATTN_FIELDS } else { 0 } + if recur.is_some() { 4 * RECUR_FIELDS } else { 0 },
@@ -1014,9 +1197,23 @@ pub fn chain_bytes(c: &Chain) -> Vec<u8> {
             b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { moe: l.moe.map(|m| MoeLinks { gating: 0, ..m }), ..*l })));
         }
         Chain::Layer(l) if l.engram.is_some() => {
-            b.push(TAG_ENGRAM);
-            b.extend_from_slice(&l.engram.unwrap().bytes());
+            let e = l.engram.unwrap();
+            match &e.ple {
+                Some(p) => {
+                    b.push(TAG_PLE);
+                    p.fields().iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+                }
+                None => b.push(TAG_ENGRAM),
+            }
+            b.extend_from_slice(&e.bytes());
             b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { engram: None, ..*l })));
+        }
+        Chain::Layer(l) if l.hcg.is_some() => {
+            b.push(TAG_HCG);
+            for v in l.hcg.unwrap().fields() {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { hcg: None, ..*l })));
         }
         Chain::Layer(l) if l.hc.is_some_and(|h| h.lag != 0) => {
             b.push(TAG_HC1);
@@ -1033,8 +1230,13 @@ pub fn chain_bytes(c: &Chain) -> Vec<u8> {
             b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { hc: None, ..*l })));
         }
         Chain::Layer(l) if l.dsa.is_some() => {
-            b.push(TAG_DSA);
-            for v in l.dsa.unwrap().fields() {
+            let d = l.dsa.unwrap();
+            let fields = match &d.mean {
+                Some(m) => (TAG_QSA, d.mean_fields(m).to_vec()),
+                None => (TAG_DSA, d.fields().to_vec()),
+            };
+            b.push(fields.0);
+            for v in fields.1 {
                 b.extend_from_slice(&v.to_le_bytes());
             }
             b.extend_from_slice(&chain_bytes(&Chain::Layer(LayerLinks { dsa: None, comp: None, engram: None, ..*l })));
@@ -1194,7 +1396,7 @@ mod tests {
     #[test]
     fn a_gated_moe_layer_round_trips_and_ungated_layers_keep_their_bytes() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 1.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
-        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
+        let l = LayerLinks { layer: 0, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
         let plain = chain_bytes(&Chain::Layer(l));
         let gated = Chain::Layer(LayerLinks { moe: Some(MoeLinks { gating: GATING_SQRT_SOFTPLUS, ..moe }), ..l });
         let b = chain_bytes(&gated);
@@ -1242,7 +1444,7 @@ mod tests {
     #[test]
     fn a_loop_slot_round_trips_around_a_gated_moe_layer() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 8f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: 0 };
-        let inner = LayerLinks { layer: 25, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
+        let inner = LayerLinks { layer: 25, proj: 0, down: 1, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
         for pass in [0, 1] {
             let l = Chain::Layer(LayerLinks { looped: Some(loop_slot(pass)), ..inner });
             let b = chain_bytes(&l);
@@ -1257,7 +1459,7 @@ mod tests {
     #[test]
     fn grouped_gating_round_trips() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: 3, w_scale: 2.5f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: gating_with_groups(0, 8, 4) };
-        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0, moe: Some(moe), attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         let b = chain_bytes(&l);
         assert_eq!(b[0], TAG_GATING);
         assert_eq!(parse_chain(&b), Some((l, b.len())));
@@ -1272,7 +1474,7 @@ mod tests {
     fn a_split_ffn_layer_round_trips_with_unit_gating() {
         let moe = MoeLinks { down_exps: 1, router: 2, probs_bias: NONE, w_scale: 1f32.to_bits(), ffn_norm: 4, gate_exps: 5, shexp_gate: NONE, gating: GATING_SOFTMAX_UNIT };
         let split = SplitFfnLinks { post_mlp: 6, post_moe: 7, exp_scale: 8 };
-        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0.5f32.to_bits(), moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: Some(split) });
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 0, down: 9, post_attn: 10, post_ffn: 11, scale: 0.5f32.to_bits(), moe: Some(moe), attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: Some(split) });
         let b = chain_bytes(&l);
         assert_eq!((b[0], b[1 + 4 * SPLIT_FFN_FIELDS]), (TAG_SPLIT_FFN, TAG_GATING));
         assert_eq!(parse_chain(&b), Some((l, b.len())));
@@ -1347,15 +1549,15 @@ mod tests {
     #[test]
     fn chain_extensions_round_trip() {
         let p = Chain::Product(ProductLink { layer: 3, link: LINK_FFN_IN, norm: 17, src: NONE });
-        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let l = Chain::Layer(LayerLinks { layer: 3, proj: 4, down: 9, post_attn: 20, post_ffn: 21, scale: NONE, moe: None, attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         let moe = MoeLinks { down_exps: 12, router: 30, probs_bias: 31, w_scale: 2.446f32.to_bits(), ffn_norm: 29, gate_exps: 13, shexp_gate: NONE, gating: 0 };
-        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lm = Chain::Layer(LayerLinks { layer: 4, proj: 5, down: 11, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         let attn = AttnLinks {
             q: 1, k: 2, v: 3, q_norm: NONE, k_norm: NONE, n_head: 32, n_head_kv: 2, head_dim: 128, rope_kind: 0, n_rot: 128,
             rope_base: 10_000f32.to_bits(), kq_scale: (1.0f32 / 128f32.sqrt()).to_bits(), swa_window: 0, softcap: 0, rope_freqs: NONE, v_norm: 0, gated: 0, slot: 0, mla_rank: 0, absorb: NONE, out: NONE,
         };
-        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
-        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let la = Chain::Layer(LayerLinks { layer: 5, proj: 6, down: 12, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: Some(attn), recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lma = Chain::Layer(LayerLinks { layer: 6, proj: 7, down: 13, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: Some(attn), recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         assert_eq!(chain_bytes(&l).len(), 25);
         assert_eq!(chain_bytes(&lm).len(), 49);
         assert_eq!(chain_bytes(&la).len(), 25 + 84);
@@ -1364,8 +1566,8 @@ mod tests {
             kind: RECUR_KDA, slot: 2, n_v_heads: 32, n_k_heads: 32, head_dim: 128, q: 40, k: 41, v: 42, conv_q: 300, conv_k: 301,
             conv_v: 302, beta: 43, decay: 44, dt: 303, a: 304, norm: 305, gate: 45, interval: 48, conv_len: 4,
         };
-        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
-        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lr = Chain::Layer(LayerLinks { layer: 7, proj: 8, down: 14, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: Some(recur), hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
+        let lmr = Chain::Layer(LayerLinks { layer: 8, proj: 9, down: 15, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: Some(moe), attn: None, recur: Some(recur), hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None });
         assert_eq!(chain_bytes(&lr).len(), 25 + 76);
         assert_eq!(chain_bytes(&lmr).len(), 49 + 76);
         let gated = MoeLinks { probs_bias: NONE, w_scale: 1f32.to_bits(), shexp_gate: 44, ..moe };
@@ -1377,10 +1579,10 @@ mod tests {
         assert_eq!(chain_bytes(&lgr).len(), 53 + 76);
         assert_eq!(chain_bytes(&lm).len(), 49);
         let hc = HcLinks { attn_fn: 1, ffn_fn: 2, attn_scale: [3, 4, 5], ffn_scale: [6, 7, 8], attn_base: 9, ffn_base: 10, n_hc: 4, sinkhorn_iters: 20, eps: 1e-6f32.to_bits() , lag: 0, prev_fn: NONE, prev_scale: [0; 3], prev_base: NONE};
-        let dsa = DsaLinks { sel: 3, kpool: 4, n_top: 512, tail: 0, iq: 50, ik: 51, ig: 52, w: 53, k_norm: 60, k_bias: 61, ape: 62, k_eps: 1e-6f32.to_bits() };
+        let dsa = DsaLinks { sel: 3, kpool: 4, n_top: 512, tail: 0, iq: 50, ik: 51, ig: 52, w: 53, k_norm: 60, k_bias: 61, ape: 62, k_eps: 1e-6f32.to_bits(), mean: None };
         let inner = match lga { Chain::Layer(x) => x, _ => unreachable!() };
         let ld = Chain::Layer(LayerLinks { dsa: Some(dsa), ..inner });
-        let lhd = Chain::Layer(LayerLinks { hc: Some(hc), dsa: Some(dsa), ..inner });
+        let lhd = Chain::Layer(LayerLinks { hc: Some(hc), hcg: None, dsa: Some(dsa), ..inner });
         assert_eq!(chain_bytes(&ld).len(), 1 + 4 * DSA_FIELDS + 53 + 84);
         assert_eq!(chain_bytes(&lhd).len(), 1 + 4 * HC_FIELDS + 1 + 4 * DSA_FIELDS + 53 + 84);
         let mut no_attn = vec![TAG_DSA];
@@ -1531,6 +1733,105 @@ mod tests {
             }
         }
         println!("{n_layers} layers, {n_products} products, {n_comp} compressed row sources, {n_sel} selection leaves, {n_engram} n-gram modules");
+    }
+
+    /// `VI_QWEN4_MANIFEST=<bin>`: every descriptor names entries of the right role, name and shape.
+    #[test]
+    #[ignore = "needs a manifest file"]
+    fn qwen4_manifest_from_env() {
+        let (entries, np) = read_file(&std::fs::read(std::env::var("VI_QWEN4_MANIFEST").unwrap()).unwrap()).unwrap();
+        let at = |i: u32| &entries[i as usize].0;
+        let layer_base = entries.iter().position(|(e, _)| e.role == ROLE_LAYER).unwrap() as u32;
+        let layers: Vec<LayerLinks> = entries.iter().filter_map(|(e, _)| if let Chain::Layer(l) = e.chain { Some(l) } else { None }).collect();
+        let (n_attn, n_ple) = (layers.iter().filter(|l| l.attn.is_some()).count() as u32, layers.iter().filter(|l| l.engram.is_some()).count() as u32);
+        let last = layers.len() as u32 - 1;
+        let named = |i: u32, l: u32, name: &str, role: u8| {
+            let e = at(i);
+            assert_eq!(e.name, format!("blk.{l}.{name}"));
+            assert!(e.role == role || (role == ROLE_PRODUCT && l == last && e.role == ROLE_OUTPUT), "{} role {}", e.name, e.role);
+            e
+        };
+        let ctx = crate::chain::ChainCtx {
+            output_role_feed: false, recur_out_f16: true, n_sel: n_attn + n_ple, n_comp: 0, n_engram: n_ple, n_moe_out: 0, n_layers: layers.len() as u32, layer_base,
+            embd_entry: np, eps: 1e-6, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn, n_recur: layers.len() as u32 - n_attn,
+            seq_heads: layers.iter().filter_map(|l| l.recur).map(|r| r.n_v_heads).max().unwrap(),
+        };
+        assert_eq!(at(np).role, ROLE_EMBD);
+        let (mut attn, mut recur) = (0, 0);
+        for (i, l) in (0u32..).zip(&layers) {
+            assert_eq!(l.layer, i);
+            assert!(l.hc.is_none());
+            let (h, m) = (l.hcg.unwrap(), l.moe.unwrap());
+            let dim = at(np).k;
+            for (half, (down, up, norm)) in [("attn", h.half(true)), ("ffn", h.half(false))] {
+                let (d, u) = (named(down, i, &format!("hc_{half}_down_inject.weight"), ROLE_PRODUCT), named(up, i, &format!("hc_{half}_up.weight"), ROLE_PRODUCT));
+                assert_eq!((d.k, d.m, u.m), (h.n_hc as u64 * dim, u.k + h.n_hc as u64, d.k));
+                assert_eq!(named(norm, i, &format!("hc_{half}_norm.weight"), ROLE_NORM).k, d.k);
+            }
+            named(l.down, i, "ffn_down_shexp.weight", ROLE_PRODUCT);
+            named(m.down_exps, i, "ffn_down_exps.weight", ROLE_PRODUCT);
+            named(m.gate_exps, i, "ffn_gate_exps.weight", ROLE_PRODUCT);
+            assert_eq!((named(m.router, i, "ffn_gate_inp.weight", ROLE_ROUTER).k, named(m.shexp_gate, i, "ffn_gate_inp_shexp.weight", ROLE_ROUTER).m), (dim, 1));
+            assert_eq!((m.probs_bias, m.gating, m.w_scale), (NONE, 0, 1f32.to_bits()));
+            match (l.attn, l.recur) {
+                (Some(a), None) => {
+                    let d = l.dsa.unwrap();
+                    let mean = d.mean.unwrap();
+                    assert_eq!((a.slot, d.sel), (attn, attn));
+                    attn += 1;
+                    named(l.proj, i, "attn_output.weight", ROLE_PRODUCT);
+                    for (x, n, role) in [
+                        (a.q, "attn_q", ROLE_PRODUCT), (a.k, "attn_k", ROLE_PRODUCT), (a.v, "attn_v", ROLE_PRODUCT), (a.q_norm, "attn_q_norm", ROLE_NORM),
+                        (a.k_norm, "attn_k_norm", ROLE_NORM), (d.iq, "indexer.q_proj", ROLE_PRODUCT), (d.ik, "indexer.k_proj", ROLE_PRODUCT),
+                        (mean.q_norm, "indexer.q_norm", ROLE_NORM), (d.k_norm, "indexer.k_norm", ROLE_NORM),
+                    ] {
+                        named(x, i, &format!("{n}.weight"), role);
+                    }
+                }
+                (None, Some(r)) => {
+                    assert_eq!((r.kind, r.slot), (RECUR_GDA_PACKED, recur));
+                    recur += 1;
+                    named(l.proj, i, "ssm_out.weight", ROLE_PRODUCT);
+                    for (x, n, role) in [
+                        (r.q, "attn_qkv_gate.weight", ROLE_PRODUCT), (r.beta, "ssm_beta_alpha.weight", ROLE_PRODUCT), (r.conv_q, "ssm_conv1d.weight", ROLE_NORM),
+                        (r.dt, "ssm_dt.bias", ROLE_NORM), (r.a, "ssm_a", ROLE_NORM), (r.norm, "ssm_norm.weight", ROLE_NORM),
+                    ] {
+                        named(x, i, n, role);
+                    }
+                }
+                _ => panic!("layer {i}"),
+            }
+            if let Some(e) = l.engram {
+                let p = e.ple.unwrap();
+                assert_eq!((e.out_leaf as u64, p.gates), (crate::chain::engram_leaf(np as u64, ctx.n_layers as u64, ctx.n_layers as u64, ctx.n_sel as u64, e.module as u64), n_attn + e.module));
+                let k = named(e.kv, i, "ple_key.weight", ROLE_PRODUCT);
+                let v = named(p.value, i, "ple_value.weight", ROLE_PRODUCT);
+                assert_eq!((k.k, v.k, k.m, v.m), (e.n_cols() as u64 * e.head_dim as u64, k.k, h.n_hc as u64 * dim, dim));
+                for (x, n) in [(p.key_norm, "ple_norm_key"), (p.query_norm, "ple_norm_query"), (p.conv_norm, "ple_norm_conv"), (p.conv, "ple_conv1d")] {
+                    let w = named(x, i, &format!("{n}.weight"), ROLE_NORM);
+                    assert_eq!(w.k * w.m, if x == p.conv { p.conv_len as u64 * k.m } else { k.m });
+                }
+            }
+        }
+        for (e, _) in &entries[..np as usize] {
+            let Chain::Product(pl) = e.chain else { panic!("{} has no link", e.name) };
+            let l = layers[pl.layer as usize];
+            let (h, l_in) = (l.hcg.unwrap(), e.name.rsplit_once(&format!("blk.{}.", pl.layer)).map(|x| x.1));
+            match pl.link {
+                LINK_HCG_ATTN_PRE | LINK_HCG_FFN_PRE => {
+                    let (_, up, norm) = h.half(pl.link == LINK_HCG_ATTN_PRE);
+                    assert_eq!((pl.src, pl.norm), (up, norm), "{}", e.name);
+                    assert_eq!(pl.link == LINK_HCG_ATTN_PRE, !l_in.unwrap().starts_with("ffn_"), "{}", e.name);
+                }
+                LINK_HCG_UP => assert_eq!((at(pl.src).m, pl.norm), (if l_in.is_some() { e.k + 4 } else { e.k }, 4), "{}", e.name),
+                LINK_HCG_HEAD_IN | LINK_HCG_HEAD_PRE => assert!(pl.layer == last && at(pl.norm).name == "output_hc_norm.weight"),
+                LINK_HCG_ATTN_IN | LINK_HCG_FFN_IN | LINK_ENGRAM | LINK_GLU => {}
+                LINK_NONE => assert!(l.proj == entries.iter().position(|x| x.0.name == e.name).unwrap() as u32),
+                k => panic!("{}: link {k}", e.name),
+            }
+        }
+        crate::support::check_manifest(&entries.iter().map(|e| e.0.clone()).collect::<Vec<_>>(), &ctx, 262_144).unwrap();
+        println!("{} layers, {attn} attention, {recur} recurrent, {np} products", layers.len());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::proto::{
     kaspad_message::Payload, GetBlockDagInfoRequestMessage, GetBlockRequestMessage, GetBlockTemplateRequestMessage,
-    GetAwaitedOpeningsRequestMessage, GetInfoRequestMessage, GetServiceProvidersRequestMessage, GetServiceStrikesRequestMessage, KaspadMessage, NotifyBlockAddedRequestMessage,
+    GetAwaitedOpeningsRequestMessage, GetInfoRequestMessage, GetRequestPromptRequestMessage, GetServiceProvidersRequestMessage, GetServiceStrikesRequestMessage, KaspadMessage, NotifyBlockAddedRequestMessage,
     NotifyNewBlockTemplateRequestMessage,
     NotifyVirtualSelectedParentChainChangedRequestMessage, RpcBlock, RpcTransaction,
     SubmitBlockRequestMessage, SubmitTransactionRequestMessage,
@@ -78,6 +78,12 @@ impl From<GetServiceProvidersRequestMessage> for KaspadMessage {
 impl From<GetAwaitedOpeningsRequestMessage> for KaspadMessage {
     fn from(a: GetAwaitedOpeningsRequestMessage) -> Self {
         KaspadMessage { payload: Some(Payload::GetAwaitedOpeningsRequest(a)) }
+    }
+}
+
+impl From<GetRequestPromptRequestMessage> for KaspadMessage {
+    fn from(a: GetRequestPromptRequestMessage) -> Self {
+        KaspadMessage { payload: Some(Payload::GetRequestPromptRequest(a)) }
     }
 }
 

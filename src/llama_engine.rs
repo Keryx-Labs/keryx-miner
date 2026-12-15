@@ -519,7 +519,7 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
             Err(_) => return Err(failed("path", "GGUF path contains a NUL byte".to_string(), false)),
         };
         log::info!("llama engine: loading {} on GPU {} via {} (in-process, zero-dup)…", gguf, gpu, so.display());
-        let (floor, cap) = crate::models::spec_for_gguf(gguf).map_or((4096, 4096), |m| (m.ctx_floor as c_int, m.ctx_cap as c_int));
+        let (floor, cap) = crate::models::spec_for_gguf(gguf).map(crate::models::ctx_window).map_or((4096, 4096), |(f, c)| (f as c_int, c as c_int));
         let max_ctx = keryx_verifiable_inference::shape::MAX_TRACE_POSITIONS.min(c_int::MAX as u32) as c_int;
         let configured_ctx: Option<c_int> =
             std::env::var("KERYX_LLAMA_CTX").ok().and_then(|s| s.parse::<c_int>().ok()).map(|c| c.clamp(1, max_ctx));
@@ -691,7 +691,7 @@ fn ensure_full_context(e: &mut Engine, gpu: usize, need: usize) -> Result<(), St
     }
     crate::pom_gpu::release_pad(gpu as u32);
     let _native = native();
-    let floor = crate::models::spec_for_gguf(&e.gguf).map_or(e.n_ctx, |m| (m.ctx_floor as c_int).min(e.n_ctx));
+    let floor = crate::models::spec_for_gguf(&e.gguf).map_or(e.n_ctx, |m| (crate::models::ctx_window(m).0 as c_int).min(e.n_ctx));
     let min_n = floor.max(need.min(c_int::MAX as usize) as c_int).min(e.n_ctx);
     let start = if min_n > e.ctx_fit { e.n_ctx } else { e.ctx_fit.max(min_n) };
     // Largest size that fits and leaves room for compute buffers; the smallest one only has to fit.
