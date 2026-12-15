@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
-index 7c258e4a1..1b97f725b 100644
+index 1f95318f173bba467e144a901eb019221bb4807f..537daec5475fbbff027a347a9772ffe70a73b426 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
 @@ -404,6 +404,12 @@ struct q8c_dev {
@@ -177,7 +177,7 @@ index 7c258e4a1..1b97f725b 100644
  
  static bool q8c_sel(const ggml_tensor * node, cudaStream_t stream) {
 diff --git a/ggml/src/ggml-cuda/q8seq.cu b/ggml/src/ggml-cuda/q8seq.cu
-index ca4ae29bd..f4bd90702 100644
+index ca4ae29bdf185c6dab5af41de24fdaedd0d4081b..f4bd9070251b95d78e98b787a738467ffe97cb1d 100644
 --- a/ggml/src/ggml-cuda/q8seq.cu
 +++ b/ggml/src/ggml-cuda/q8seq.cu
 @@ -162,10 +162,14 @@ static __device__ void qs_push(qs_stream & st, uint32_t cv[8], qs_cap * caps, ui
@@ -382,7 +382,7 @@ index ca4ae29bd..f4bd90702 100644
          return -3;
      }
 diff --git a/ggml/src/ggml-cuda/q8seq.cuh b/ggml/src/ggml-cuda/q8seq.cuh
-index 1154a5e49..bfde98ea9 100644
+index 1154a5e4920830cb48673bb5f5badd023bf780c8..bfde98ea993946fae7e3a07d7608bf3d3d996c15 100644
 --- a/ggml/src/ggml-cuda/q8seq.cuh
 +++ b/ggml/src/ggml-cuda/q8seq.cuh
 @@ -16,6 +16,7 @@ enum q8s_kind {
@@ -394,10 +394,10 @@ index 1154a5e49..bfde98ea9 100644
  
  // Hooks (current device).
 diff --git a/src/llama-kv-cache-dsv4.cpp b/src/llama-kv-cache-dsv4.cpp
-index 9c0a9b22d..ea41da524 100644
+index 93ff4cf42ce9cff3b155eb2e551a3f58d1ede00f..bf5d3fc84eed871c9a47510a504d7d29025968e9 100644
 --- a/src/llama-kv-cache-dsv4.cpp
 +++ b/src/llama-kv-cache-dsv4.cpp
-@@ -1376,7 +1376,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+@@ -1377,7 +1377,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
      kv_csa = std::make_unique<llama_kv_cache>(
              model, no_alloc, hparams_csa, type_k, type_v,
              v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
@@ -406,7 +406,7 @@ index 9c0a9b22d..ea41da524 100644
  
      LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
              __func__, dsv4_comp_size(kv_size, ratio_hca));
-@@ -1384,7 +1384,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+@@ -1385,7 +1385,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
      kv_hca = std::make_unique<llama_kv_cache>(
              model, no_alloc, hparams_hca, type_k, type_v,
              v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
@@ -415,7 +415,7 @@ index 9c0a9b22d..ea41da524 100644
  
      LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
              __func__, dsv4_comp_size(kv_size, ratio_csa));
-@@ -1392,7 +1392,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
+@@ -1393,7 +1393,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
      kv_lid = std::make_unique<llama_kv_cache>(
              model, no_alloc, hparams_lid, type_k, type_v,
              v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
@@ -425,10 +425,10 @@ index 9c0a9b22d..ea41da524 100644
      LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
  
 diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
-index 9cc21d429..ae353621a 100644
+index 8011859a702aaf9ac96d8dae0b8e242019ef88e2..07602543ec038119dd97591572d24c97824d062b 100644
 --- a/src/models/deepseek41.cpp
 +++ b/src/models/deepseek41.cpp
-@@ -449,7 +449,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
+@@ -615,7 +615,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
  
      ggml_tensor * q = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq_b, qr), n_embd_head, n_head, nt);
      q = rope(q, inp_pos, n_embd_head_nope);
@@ -437,7 +437,7 @@ index 9cc21d429..ae353621a 100644
  
      ggml_tensor * kv = build_norm(build_lora_mm(layer.wkv, cur), layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
      kv = rope(ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt), inp_pos, n_embd_head_nope);
-@@ -595,7 +595,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
+@@ -761,7 +761,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                      ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
                      bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
                      cb(bmax, "cand_block_score", il);
@@ -450,8 +450,8 @@ index 9cc21d429..ae353621a 100644
                  } else if (use_blk) {
                      // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
                      ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
-@@ -609,7 +613,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
-                     score = ggml_add(ctx0, score, bm);
+@@ -787,7 +791,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
+                     }
                  }
  
 -                parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
@@ -463,3 +463,13 @@ index 9cc21d429..ae353621a 100644
              }
  
              const auto join = [&](std::vector<ggml_tensor *> v) {
+@@ -977,6 +985,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+             && (hparams.dsv41_cand_src <= prune_layer_id)
+             && (prune_layer_id >= 0 && prune_layer_id + 1 < n_layer);
+ 
++    // every layer computes every position: the trace commits to all of them
++    prune_enabled = false;
++
+     if (prune_enabled) {
+         for (int il = prune_layer_id + 1; il < n_layer; ++il) {
+             prune_enabled &= !hparams.is_ple(il);

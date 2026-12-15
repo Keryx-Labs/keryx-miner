@@ -1,5 +1,5 @@
 diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
-index 112ad9276..a65b0156f 100644
+index 112ad927617b82b9c157a1e19f785129fc44e286..a65b0156f6369f5280ee14d86ee2791dc0e2da13 100644
 --- a/src/models/bailingmoe3.cpp
 +++ b/src/models/bailingmoe3.cpp
 @@ -333,6 +333,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :

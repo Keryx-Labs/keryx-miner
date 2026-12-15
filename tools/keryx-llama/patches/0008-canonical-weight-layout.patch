@@ -1,5 +1,5 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 699f380c8..18ce769ad 100644
+index 325467f6a084e4ea507209ae111056100d31e9a6..99963d72eafcd9ae2a98d0de02138fada01c48c1 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -56,6 +56,105 @@ thread_local const size_t *        keryx_llama_local_resident_nbytes = nullptr;
@@ -108,7 +108,7 @@ index 699f380c8..18ce769ad 100644
  static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
      switch (arch) {
          case LLM_ARCH_CLIP:
-@@ -2114,7 +2213,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2145,7 +2244,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  if (buf == nullptr) {

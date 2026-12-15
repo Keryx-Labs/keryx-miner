@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 58e771d42..bf95a453d 100644
+index d5f7a9d83fa260bf43d0b8c40f090d0b0ad2eacb..873c75bf1fb15a85838092089d46cbf4e57699fb 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -56,6 +56,8 @@ extern "C" {
@@ -12,7 +12,7 @@ index 58e771d42..bf95a453d 100644
      GGML_API size_t                         ggml_backend_buffer_get_size      (ggml_backend_buffer_t buffer);
      GGML_API enum ggml_status               ggml_backend_buffer_init_tensor   (ggml_backend_buffer_t buffer, struct ggml_tensor * tensor);
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 1cd81eeae..a241915dc 100644
+index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..a241915dc20b5b52717b6afb367aeab3fef4afc8 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
 @@ -26,6 +26,8 @@ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
@@ -25,7 +25,7 @@ index 1cd81eeae..a241915dc 100644
  // conduct allreduce operation between devices
  GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 9a12391bb..132cd3a74 100644
+index 560dc94d66a9943b86c9db309c692f2f5d054b58..2fa3a0f6502557100a62ddc738e8da1407760469 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -265,6 +265,15 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
@@ -45,10 +45,10 @@ index 9a12391bb..132cd3a74 100644
      GGML_ASSERT(buffer);
      return buffer->size;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae60133..2c61dad41 100644
+index 22a3069a05b37a21953c6d9f821f856deac72f9f..e3a431dba8fb47180d6b9f4cd6953bc79d6830ed 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1335,6 +1335,24 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -1343,6 +1343,24 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .is_host             = */ NULL,
  };
  

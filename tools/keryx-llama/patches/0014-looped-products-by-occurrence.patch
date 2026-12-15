@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 87cea516f..140f8672e 100644
+index e2953c577183948006b1b76c6b34af887f3312ca..fd9dd7a3e064f17fbd13d2597e6c0e643d02a474 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3509,6 +3509,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3550,6 +3550,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  GGML_UNUSED(integrated);
  #endif  // NDEBUG
  
@@ -11,7 +11,7 @@ index 87cea516f..140f8672e 100644
                  ggml_cuda_q8c_node(node, cuda_ctx->stream());
                  ggml_cuda_q8s_node(node, cuda_ctx->stream());
 diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
-index 1b97f725b..120ba42de 100644
+index 537daec5475fbbff027a347a9772ffe70a73b426..7a1297bebdc42cb26f7834a0b8310162284f67d2 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
 @@ -15,6 +15,10 @@
@@ -203,7 +203,7 @@ index 1b97f725b..120ba42de 100644
          return;
      }
 diff --git a/ggml/src/ggml-cuda/q8canon.cuh b/ggml/src/ggml-cuda/q8canon.cuh
-index 1b48e129a..50f57d53b 100644
+index 1b48e129aa468ecf175f66e0b74cd0d8ad19ac02..50f57d53b1ad2c295d6b57c584329850a40bd0a5 100644
 --- a/ggml/src/ggml-cuda/q8canon.cuh
 +++ b/ggml/src/ggml-cuda/q8canon.cuh
 @@ -38,6 +38,7 @@ void   ggml_cuda_q8c_gather_rows(const void * base, int kind, int64_t n_leaves,

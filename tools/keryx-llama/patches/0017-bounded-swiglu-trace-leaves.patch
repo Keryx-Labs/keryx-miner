@@ -1,6 +1,8 @@
+diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
+index cf335abead704029c4dacfa9e127d61fbc34cac9..5108e2960682ed0a9040644840fbef1bab0ddfeb 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
-@@ -1132,6 +1132,13 @@
+@@ -1132,6 +1132,13 @@ void ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream) {
          return;
      }
      const ggml_tensor * mm = node->src[0];
@@ -14,7 +16,7 @@
      // a GLU fed by the gate and up views of one fused product
      if (mm && node->op == GGML_OP_GLU && mm->op == GGML_OP_VIEW && node->src[1] && node->src[1]->op == GGML_OP_VIEW
          && mm->view_src && mm->view_src == node->src[1]->view_src) {
-@@ -1152,7 +1159,7 @@
+@@ -1152,7 +1159,7 @@ void ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream) {
      const q8c_product & p = q8c_current()->prod[r];
      if (mm->op == GGML_OP_MUL_MAT_ID) {
          const ggml_tensor * ids = mm->src[2];
@@ -23,7 +25,7 @@
              const int64_t n_used = node->ne[1], n_leaves = node->ne[2];
              ggml_cuda_q8c_gather_rows(node->data, Q8C_ROWS, n_leaves, node->ne[0]*sizeof(float), 0, n_used, n_used, 1,
                                        ids->data, n_used*sizeof(int32_t), ids->nb[1], 2*r + 1,
-@@ -1161,7 +1168,7 @@
+@@ -1161,7 +1168,7 @@ void ggml_cuda_q8c_node(const ggml_tensor * node, cudaStream_t stream) {
          return;
      }
      bool y = false;
