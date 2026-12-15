@@ -23,6 +23,11 @@
 //! [ciphertext: ChaCha20-Poly1305(k_prompt, nonce, prompt) — at least the 16-byte tag]
 //! ```
 //!
+//! Version 2 writes `[prompt_tokens: 4]` before the ciphertext: the most tokens of the prompt a
+//! responder reads, the rest being dropped. Version 3 further replaces the ciphertext by
+//! `[sealed_len: 4] ceil(sealed_len / 32768) × [SHA-256: 32]`: the ciphertext follows on chain in
+//! `AiRequestPart` transactions, sliced every 32 KiB.
+//!
 //! Response envelope — the `private_body` of an `AiResponsePayload` (or an IPFS blob):
 //!
 //! ```text
@@ -70,14 +75,21 @@ use hmac::{Hmac, Mac};
 use rand::{CryptoRng, RngCore};
 use secp256k1::ecdh::SharedSecret;
 use secp256k1::{Parity, PublicKey, SECP256K1, SecretKey, XOnlyPublicKey};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
-use crate::ai_payload::{AI_REQUEST_HEADER_LEN, AiRequestPayload, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN};
+use crate::ai_payload::{
+    AI_REQUEST_HEADER_LEN, AiRequestPayload, MAX_AI_REQUEST_PAYLOAD_LEN_H19, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, MAX_PROMPT_PARTS,
+    PROMPT_PART_LEN,
+};
 
 /// Envelope marker: a leading NUL so no UTF-8 prompt can collide with it.
 pub const PRIVATE_MAGIC: [u8; 4] = [0x00, b'K', b'X', b'P'];
 /// Envelope format version. The key schedule is not part of the format (see the module docs).
 pub const PRIVATE_VERSION: u8 = 1;
+/// Version of a request envelope that bounds the tokens of its prompt.
+pub const PRIVATE_VERSION_SIZED: u8 = 2;
+/// Version of a sized request envelope whose ciphertext is sent in parts.
+pub const PRIVATE_VERSION_SPLIT: u8 = 3;
 /// Responders a single request may name: a whole tier cohort, with headroom.
 pub const MAX_PRIVATE_RECIPIENTS: usize = 128;
 /// ChaCha20-Poly1305 nonce length.
@@ -150,6 +162,39 @@ pub struct PrivateRecipient {
     pub wrapped_root_key: [u8; PRIVATE_WRAPPED_KEY_LEN],
 }
 
+/// Hash a request commits a part of its sealed prompt to.
+pub fn part_hash(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// The sealed prompt of a request sent in parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPrompt {
+    /// Length of the whole ciphertext.
+    pub sealed_len: u32,
+    /// [`part_hash`] of every part, in order.
+    pub parts: Vec<[u8; 32]>,
+}
+
+impl SplitPrompt {
+    /// The commitment to `sealed`, cut every [`PROMPT_PART_LEN`] bytes.
+    pub fn of(sealed: &[u8]) -> Self {
+        Self { sealed_len: sealed.len() as u32, parts: sealed.chunks(PROMPT_PART_LEN).map(part_hash).collect() }
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, PrivateError> {
+        let Some((len, hashes)) = bytes.split_first_chunk::<4>() else {
+            return Err(PrivateError::Malformed("truncated part list"));
+        };
+        let sealed_len = u32::from_le_bytes(*len);
+        let n = (sealed_len as usize).div_ceil(PROMPT_PART_LEN);
+        if sealed_len as usize <= PRIVATE_TAG_LEN || n > MAX_PROMPT_PARTS || hashes.len() != n * 32 {
+            return Err(PrivateError::Malformed("bad part list"));
+        }
+        Ok(Self { sealed_len, parts: hashes.chunks_exact(32).map(|h| h.try_into().unwrap()).collect() })
+    }
+}
+
 /// A parsed request envelope (the `prompt` field of a private `AiRequestPayload`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateRequestEnvelope {
@@ -157,13 +202,29 @@ pub struct PrivateRequestEnvelope {
     pub nonce: [u8; PRIVATE_NONCE_LEN],
     /// Strictly ascending by escrow pubkey — the canonical order, enforced by [`Self::parse`].
     pub recipients: Vec<PrivateRecipient>,
+    /// The sealed prompt; empty when it is sent in parts.
     pub ciphertext: Vec<u8>,
+    /// Most tokens of the prompt a responder reads; `None` in a version 1 envelope.
+    pub prompt_tokens: Option<u32>,
+    /// Present when the sealed prompt is sent in parts.
+    pub split: Option<SplitPrompt>,
 }
 
 impl PrivateRequestEnvelope {
     /// Whether a prompt field carries the envelope marker. Cheap; says nothing about validity.
     pub fn is_private(prompt: &[u8]) -> bool {
         prompt.len() >= PRIVATE_MAGIC.len() && prompt[..PRIVATE_MAGIC.len()] == PRIVATE_MAGIC
+    }
+
+    /// Whether a prompt field announces a sealed prompt sent in parts. As cheap as
+    /// [`Self::is_private`].
+    pub fn is_split(prompt: &[u8]) -> bool {
+        Self::is_private(prompt) && prompt.get(PRIVATE_MAGIC.len()) == Some(&PRIVATE_VERSION_SPLIT)
+    }
+
+    /// Length of the sealed prompt, wherever it is carried.
+    pub fn sealed_len(&self) -> usize {
+        self.split.as_ref().map_or(self.ciphertext.len(), |s| s.sealed_len as usize)
     }
 
     /// Strict parse: exact layout, supported version, valid ephemeral point, 1..=128 valid x-only
@@ -177,9 +238,12 @@ impl PrivateRequestEnvelope {
         if prompt.len() < PRIVATE_REQUEST_HEADER_LEN {
             return Err(PrivateError::Malformed("truncated header"));
         }
-        if prompt[4] != PRIVATE_VERSION {
-            return Err(PrivateError::Malformed("unsupported version"));
-        }
+        let (sized, in_parts) = match prompt[4] {
+            PRIVATE_VERSION => (false, false),
+            PRIVATE_VERSION_SIZED => (true, false),
+            PRIVATE_VERSION_SPLIT => (true, true),
+            _ => return Err(PrivateError::Malformed("unsupported version")),
+        };
         let ephemeral_pubkey: [u8; 33] = prompt[5..38].try_into().unwrap();
         PublicKey::from_slice(&ephemeral_pubkey).map_err(|_| PrivateError::InvalidKey)?;
         let nonce: [u8; PRIVATE_NONCE_LEN] = prompt[38..50].try_into().unwrap();
@@ -208,14 +272,44 @@ impl PrivateRequestEnvelope {
                 prompt[at + 32..at + PRIVATE_RECIPIENT_ENTRY_LEN].try_into().unwrap();
             recipients.push(PrivateRecipient { escrow_pubkey, wrapped_root_key });
         }
-        Ok(Self { ephemeral_pubkey, nonce, recipients, ciphertext: prompt[entries_end..].to_vec() })
+        let mut rest = &prompt[entries_end..];
+        let mut prompt_tokens = None;
+        if sized {
+            let (tokens, sealed) = rest.split_first_chunk::<4>().ok_or(PrivateError::Malformed("truncated prompt size"))?;
+            prompt_tokens = Some(u32::from_le_bytes(*tokens)).filter(|t| *t > 0);
+            if prompt_tokens.is_none() || (!in_parts && sealed.len() < PRIVATE_TAG_LEN) {
+                return Err(PrivateError::Malformed("bad prompt size"));
+            }
+            rest = sealed;
+        }
+        let (ciphertext, split) = if in_parts { (Vec::new(), Some(SplitPrompt::parse(rest)?)) } else { (rest.to_vec(), None) };
+        Ok(Self { ephemeral_pubkey, nonce, recipients, ciphertext, prompt_tokens, split })
     }
 
     /// Canonical bytes; `parse(serialize(e)) == e`.
     pub fn serialize(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.header_len() + self.ciphertext.len());
+        let mut out = self.header_bytes();
+        if let Some(tokens) = self.prompt_tokens {
+            out.extend_from_slice(&tokens.to_le_bytes());
+        }
+        match &self.split {
+            Some(split) => {
+                out.extend_from_slice(&split.sealed_len.to_le_bytes());
+                split.parts.iter().for_each(|h| out.extend_from_slice(h));
+            }
+            None => out.extend_from_slice(&self.ciphertext),
+        }
+        out
+    }
+
+    fn header_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.header_len());
         out.extend_from_slice(&PRIVATE_MAGIC);
-        out.push(PRIVATE_VERSION);
+        out.push(match (&self.split, self.prompt_tokens) {
+            (Some(_), _) => PRIVATE_VERSION_SPLIT,
+            (None, Some(_)) => PRIVATE_VERSION_SIZED,
+            (None, None) => PRIVATE_VERSION,
+        });
         out.extend_from_slice(&self.ephemeral_pubkey);
         out.extend_from_slice(&self.nonce);
         out.push(self.recipients.len() as u8);
@@ -223,7 +317,6 @@ impl PrivateRequestEnvelope {
             out.extend_from_slice(&r.escrow_pubkey);
             out.extend_from_slice(&r.wrapped_root_key);
         }
-        out.extend_from_slice(&self.ciphertext);
         out
     }
 
@@ -398,7 +491,16 @@ impl Drop for OpenedRequest {
 /// Largest plaintext prompt a request naming `n_recipients` responders can carry, given the
 /// private AiRequest payload cap.
 pub fn max_private_prompt_len(n_recipients: usize) -> usize {
-    (MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN - AI_REQUEST_HEADER_LEN)
+    prompt_room(MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, n_recipients)
+}
+
+/// [`max_private_prompt_len`] from the H19 activation on.
+pub fn max_private_prompt_len_h19(n_recipients: usize) -> usize {
+    prompt_room(MAX_AI_REQUEST_PAYLOAD_LEN_H19 - 4, n_recipients)
+}
+
+fn prompt_room(max_payload_len: usize, n_recipients: usize) -> usize {
+    (max_payload_len - AI_REQUEST_HEADER_LEN)
         .saturating_sub(PRIVATE_REQUEST_HEADER_LEN + n_recipients * PRIVATE_RECIPIENT_ENTRY_LEN + PRIVATE_TAG_LEN)
 }
 
@@ -474,16 +576,93 @@ pub fn seal_request_v1_with_rng<R: RngCore + CryptoRng>(
     Ok((payload, secret))
 }
 
+/// [`seal_request`] from H19: a responder reads the first `prompt_tokens` tokens of the prompt, at
+/// most. A prompt too long for the request is sent in parts, returned sealed, to be carried by one
+/// `AiRequestPart` each once the request transaction has its id.
+#[allow(clippy::type_complexity)]
+pub fn seal_request_h19(
+    model_id: [u8; 32],
+    max_tokens: u32,
+    inference_reward: u64,
+    priority_fee: u64,
+    prompt: &[u8],
+    prompt_tokens: u32,
+    recipients: &[[u8; 32]],
+) -> Result<(AiRequestPayload, Vec<Vec<u8>>, PrivateRequestSecret), PrivateError> {
+    let form = if prompt.len() > max_private_prompt_len_h19(recipients.len()) { SealForm::Parts } else { SealForm::Sized };
+    seal_request_as(form(prompt_tokens), model_id, max_tokens, inference_reward, priority_fee, prompt, recipients)
+}
+
+/// [`seal_request_h19`], always in parts.
+#[allow(clippy::type_complexity)]
+pub fn seal_request_in_parts(
+    model_id: [u8; 32],
+    max_tokens: u32,
+    inference_reward: u64,
+    priority_fee: u64,
+    prompt: &[u8],
+    prompt_tokens: u32,
+    recipients: &[[u8; 32]],
+) -> Result<(AiRequestPayload, Vec<Vec<u8>>, PrivateRequestSecret), PrivateError> {
+    seal_request_as(SealForm::Parts(prompt_tokens), model_id, max_tokens, inference_reward, priority_fee, prompt, recipients)
+}
+
+#[allow(clippy::type_complexity)]
+fn seal_request_as(
+    form: SealForm,
+    model_id: [u8; 32],
+    max_tokens: u32,
+    inference_reward: u64,
+    priority_fee: u64,
+    prompt: &[u8],
+    recipients: &[[u8; 32]],
+) -> Result<(AiRequestPayload, Vec<Vec<u8>>, PrivateRequestSecret), PrivateError> {
+    let rng = &mut rand::rngs::OsRng;
+    let mut secret = PrivateRequestSecret { schedule: KeySchedule::V2, bytes: [0u8; PRIVATE_ROOT_KEY_LEN] };
+    rng.fill_bytes(&mut secret.bytes);
+    let mut nonce = [0u8; PRIVATE_NONCE_LEN];
+    rng.fill_bytes(&mut nonce);
+    let ephemeral_secret = ephemeral_secret_v2(&secret.bytes);
+    let request = AiRequestPayload::new(model_id, max_tokens, inference_reward, priority_fee, Vec::new());
+    let (payload, sealed) = seal_envelope(&secret, &ephemeral_secret, nonce, request, prompt, recipients, form)?;
+    Ok((payload, sealed.chunks(PROMPT_PART_LEN).map(<[u8]>::to_vec).collect(), secret))
+}
+
 /// Seals `prompt` into `request` (its prompt field still empty) to `recipients`, under the key
 /// schedule and root key of `secret`.
 fn seal_payload(
     secret: &PrivateRequestSecret,
     ephemeral_secret: &SecretKey,
     nonce: [u8; PRIVATE_NONCE_LEN],
-    mut request: AiRequestPayload,
+    request: AiRequestPayload,
     prompt: &[u8],
     recipients: &[[u8; 32]],
 ) -> Result<AiRequestPayload, PrivateError> {
+    seal_envelope(secret, ephemeral_secret, nonce, request, prompt, recipients, SealForm::Inline).map(|(payload, _)| payload)
+}
+
+/// What a sealed request carries of its prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealForm {
+    /// The ciphertext, version 1.
+    Inline,
+    /// The most tokens to read, and the ciphertext.
+    Sized(u32),
+    /// The most tokens to read, and the hashes of the parts.
+    Parts(u32),
+}
+
+/// [`seal_payload`] in `form`; a prompt sent in parts is returned sealed beside the request (empty
+/// otherwise).
+fn seal_envelope(
+    secret: &PrivateRequestSecret,
+    ephemeral_secret: &SecretKey,
+    nonce: [u8; PRIVATE_NONCE_LEN],
+    mut request: AiRequestPayload,
+    prompt: &[u8],
+    recipients: &[[u8; 32]],
+    form: SealForm,
+) -> Result<(AiRequestPayload, Vec<u8>), PrivateError> {
     let mut keys: Vec<[u8; 32]> = recipients.to_vec();
     keys.sort_unstable();
     keys.dedup();
@@ -494,7 +673,13 @@ fn seal_payload(
         return Err(PrivateError::TooManyRecipients(keys.len()));
     }
     let points = keys.iter().map(lift_x).collect::<Result<Vec<PublicKey>, _>>()?;
-    let max_prompt = max_private_prompt_len(keys.len());
+    let (in_parts, prompt_tokens) = match form {
+        SealForm::Inline => (false, None),
+        SealForm::Sized(tokens) => (false, Some(tokens.max(1))),
+        SealForm::Parts(tokens) => (true, Some(tokens.max(1))),
+    };
+    let max_prompt =
+        if in_parts { MAX_PROMPT_PARTS * PROMPT_PART_LEN - PRIVATE_TAG_LEN } else { max_private_prompt_len_h19(keys.len()) };
     if prompt.len() > max_prompt {
         return Err(PrivateError::PromptTooLarge(prompt.len(), max_prompt));
     }
@@ -504,8 +689,14 @@ fn seal_payload(
     let ephemeral_pubkey = PublicKey::from_secret_key(SECP256K1, ephemeral_secret).serialize();
     let header = request.header_bytes();
 
-    let mut envelope =
-        PrivateRequestEnvelope { ephemeral_pubkey, nonce, recipients: Vec::with_capacity(keys.len()), ciphertext: Vec::new() };
+    let mut envelope = PrivateRequestEnvelope {
+        ephemeral_pubkey,
+        nonce,
+        recipients: Vec::with_capacity(keys.len()),
+        ciphertext: Vec::new(),
+        prompt_tokens,
+        split: in_parts.then(|| SplitPrompt { sealed_len: 0, parts: Vec::new() }),
+    };
     for (key, point) in keys.iter().zip(points.iter()) {
         let shared = SharedSecret::new(point, ephemeral_secret);
         let kek = hkdf(salt, &shared.secret_bytes(), &[INFO_KEK, &ephemeral_pubkey, key]);
@@ -515,15 +706,19 @@ fn seal_payload(
             wrapped_root_key: wrapped.try_into().map_err(|_| PrivateError::Malformed("bad wrapped key length"))?,
         });
     }
-    // Associated data: the request header followed by the envelope header (the ciphertext is
-    // still empty, so `serialize` yields exactly the header).
+    // Associated data: the request header followed by the envelope header.
     let mut aad = header.to_vec();
-    aad.extend_from_slice(&envelope.serialize());
+    aad.extend_from_slice(&envelope.header_bytes());
     let k_prompt = hkdf(salt, &root_key, &[INFO_PROMPT]);
-    envelope.ciphertext = aead_encrypt(&k_prompt, &nonce, prompt, &aad)?;
+    let mut sealed = aead_encrypt(&k_prompt, &nonce, prompt, &aad)?;
+    if in_parts {
+        envelope.split = Some(SplitPrompt::of(&sealed));
+    } else {
+        envelope.ciphertext = std::mem::take(&mut sealed);
+    }
 
     request.prompt = envelope.serialize();
-    Ok(request)
+    Ok((request, sealed))
 }
 
 /// Responder side: opens a private request with the escrow secret key (the one that signs V2
@@ -531,6 +726,27 @@ fn seal_payload(
 /// Opens requests of both key schedules.
 pub fn open_request(payload: &AiRequestPayload, escrow_secret: &[u8; 32]) -> Result<OpenedRequest, PrivateError> {
     let envelope = PrivateRequestEnvelope::parse(&payload.prompt)?;
+    if envelope.split.is_some() {
+        return Err(PrivateError::Malformed("the prompt is sent in parts"));
+    }
+    open_envelope(payload, &envelope, &envelope.ciphertext, escrow_secret)
+}
+
+/// [`open_request`] for a request sent in parts; `sealed` is its parts joined in order.
+pub fn open_request_parts(payload: &AiRequestPayload, sealed: &[u8], escrow_secret: &[u8; 32]) -> Result<OpenedRequest, PrivateError> {
+    let envelope = PrivateRequestEnvelope::parse(&payload.prompt)?;
+    if envelope.split.as_ref() != Some(&SplitPrompt::of(sealed)) {
+        return Err(PrivateError::Malformed("the parts do not match the request"));
+    }
+    open_envelope(payload, &envelope, sealed, escrow_secret)
+}
+
+fn open_envelope(
+    payload: &AiRequestPayload,
+    envelope: &PrivateRequestEnvelope,
+    sealed: &[u8],
+    escrow_secret: &[u8; 32],
+) -> Result<OpenedRequest, PrivateError> {
     let sk = SecretKey::from_slice(escrow_secret).map_err(|_| PrivateError::InvalidKey)?;
     let (xonly, parity) = sk.x_only_public_key(SECP256K1);
     let my_key = xonly.serialize();
@@ -553,7 +769,7 @@ pub fn open_request(payload: &AiRequestPayload, escrow_secret: &[u8; 32]) -> Res
     let mut aad = header.to_vec();
     aad.extend_from_slice(&payload.prompt[..envelope.header_len()]);
     let k_prompt = hkdf(schedule.salt(), &root_key, &[INFO_PROMPT]);
-    let prompt = aead_decrypt(&k_prompt, &envelope.nonce, &envelope.ciphertext, &aad)?;
+    let prompt = aead_decrypt(&k_prompt, &envelope.nonce, sealed, &aad)?;
     let key = match schedule {
         KeySchedule::V1 => response_key_v1(&root_key, &my_key),
         KeySchedule::V2 => response_key_v2(&shared, &root_key, &my_key),
@@ -841,6 +1057,78 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_sent_in_parts_round_trips() {
+        let mut r = rng(11);
+        let (sk, pk) = escrow_key(&mut r, None);
+        for len in [1, PROMPT_PART_LEN - PRIVATE_TAG_LEN, PROMPT_PART_LEN, 5 * PROMPT_PART_LEN + 7] {
+            let prompt: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (payload, parts, secret) = seal_request_in_parts(MODEL, 256, 1, 1, &prompt, 9, &[pk]).unwrap();
+            assert!(PrivateRequestEnvelope::is_split(&payload.prompt));
+            let envelope = PrivateRequestEnvelope::parse(&payload.prompt).unwrap();
+            assert_eq!(envelope.serialize(), payload.prompt);
+            assert_eq!(envelope.sealed_len(), len + PRIVATE_TAG_LEN);
+            assert_eq!(envelope.prompt_tokens, Some(9));
+            let split = envelope.split.unwrap();
+            assert_eq!(split.parts, parts.iter().map(|p| part_hash(p)).collect::<Vec<_>>());
+            assert_eq!(parts.len(), (len + PRIVATE_TAG_LEN).div_ceil(PROMPT_PART_LEN));
+
+            let mut sealed = parts.concat();
+            let opened = open_request_parts(&payload, &sealed, &sk).unwrap();
+            assert_eq!(opened.prompt, prompt);
+            let body = seal_response(&opened.response_key, &[2u8; 32], b"answer");
+            assert_eq!(open_response(&secret, &[2u8; 32], &pk, &body).unwrap(), b"answer");
+            assert!(open_request(&payload, &sk).is_err());
+            sealed[0] ^= 1;
+            assert!(open_request_parts(&payload, &sealed, &sk).is_err());
+        }
+    }
+
+    #[test]
+    fn a_sized_prompt_round_trips() {
+        let mut r = rng(13);
+        let (sk, pk) = escrow_key(&mut r, None);
+        let (payload, parts, _) = seal_request_h19(MODEL, 256, 1, 1, b"hello", 5, &[pk]).unwrap();
+        assert!(parts.is_empty());
+        assert!(!PrivateRequestEnvelope::is_split(&payload.prompt));
+        let envelope = PrivateRequestEnvelope::parse(&payload.prompt).unwrap();
+        assert_eq!((envelope.prompt_tokens, envelope.sealed_len()), (Some(5), 5 + PRIVATE_TAG_LEN));
+        assert_eq!(envelope.serialize(), payload.prompt);
+        assert_eq!(open_request(&payload, &sk).unwrap().prompt, b"hello");
+        let at = PRIVATE_REQUEST_HEADER_LEN + PRIVATE_RECIPIENT_ENTRY_LEN;
+        let mut zero = payload.prompt.clone();
+        zero[at..at + 4].fill(0);
+        assert_eq!(PrivateRequestEnvelope::parse(&zero), Err(PrivateError::Malformed("bad prompt size")));
+        assert!(PrivateRequestEnvelope::parse(&payload.prompt[..at + 4 + PRIVATE_TAG_LEN - 1]).is_err());
+
+        let max = max_private_prompt_len_h19(1);
+        for (len, split) in [(max, false), (max + 1, true)] {
+            let (payload, parts, _) = seal_request_h19(MODEL, 256, 1, 1, &vec![1u8; len], 7, &[pk]).unwrap();
+            assert_eq!((PrivateRequestEnvelope::is_split(&payload.prompt), !parts.is_empty()), (split, split));
+            assert!(payload.serialize().len() <= MAX_AI_REQUEST_PAYLOAD_LEN_H19);
+        }
+    }
+
+    #[test]
+    fn a_malformed_part_list_is_refused() {
+        let mut r = rng(12);
+        let (_, pk) = escrow_key(&mut r, None);
+        let (payload, _, _) = seal_request_in_parts(MODEL, 256, 1, 1, &vec![7u8; 40_000], 9, &[pk]).unwrap();
+        let at = PRIVATE_REQUEST_HEADER_LEN + PRIVATE_RECIPIENT_ENTRY_LEN + 4;
+        let with_len = |len: u32| {
+            let mut p = payload.prompt.clone();
+            p[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            PrivateRequestEnvelope::parse(&p)
+        };
+        assert!(with_len(2 * PROMPT_PART_LEN as u32).is_ok());
+        for len in [0, PRIVATE_TAG_LEN as u32, PROMPT_PART_LEN as u32, 2 * PROMPT_PART_LEN as u32 + 1, u32::MAX] {
+            assert_eq!(with_len(len), Err(PrivateError::Malformed("bad part list")), "{len}");
+        }
+        assert!(PrivateRequestEnvelope::parse(&payload.prompt[..payload.prompt.len() - 1]).is_err());
+        let too_long = vec![0u8; MAX_PROMPT_PARTS * PROMPT_PART_LEN];
+        assert!(matches!(seal_request_in_parts(MODEL, 256, 1, 1, &too_long, 9, &[pk]), Err(PrivateError::PromptTooLarge(..))));
+    }
+
+    #[test]
     fn response_tampering_is_detected() {
         let mut r = rng(5);
         let (sk, pk) = escrow_key(&mut r, None);
@@ -870,7 +1158,7 @@ mod tests {
         let good = payload.prompt.clone();
 
         let mut bad = good.clone();
-        bad[4] = 2;
+        bad[4] = 4;
         assert_eq!(PrivateRequestEnvelope::parse(&bad), Err(PrivateError::Malformed("unsupported version")));
 
         let mut bad = good.clone();
@@ -922,19 +1210,21 @@ mod tests {
             PrivateError::TooManyRecipients(MAX_PRIVATE_RECIPIENTS + 1)
         );
 
-        let max = max_private_prompt_len(1);
+        let max = max_private_prompt_len_h19(1);
         let (payload, _) = seal(&vec![b'a'; max], &[pk], &mut r);
-        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
+        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PAYLOAD_LEN_H19 - 4, "a sized envelope takes four more bytes");
         assert!(AiRequestPayload::deserialize(&payload.serialize()).is_some());
         assert_eq!(
             seal_request_with_rng(MODEL, 1, 1, 1, &vec![b'a'; max + 1], &[pk], &mut r).unwrap_err(),
             PrivateError::PromptTooLarge(max + 1, max)
         );
+        let (legacy, _) = seal(&vec![b'a'; max_private_prompt_len(1)], &[pk], &mut r);
+        assert_eq!(legacy.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
         // A full cohort still fits a useful prompt, and parses back.
         let full: Vec<[u8; 32]> = many[..MAX_PRIVATE_RECIPIENTS].to_vec();
-        assert!(max_private_prompt_len(MAX_PRIVATE_RECIPIENTS) >= 4_000);
-        let (payload, _) = seal(&vec![b'b'; max_private_prompt_len(MAX_PRIVATE_RECIPIENTS)], &full, &mut r);
-        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
+        assert!(max_private_prompt_len_h19(MAX_PRIVATE_RECIPIENTS) >= 4_000);
+        let (payload, _) = seal(&vec![b'b'; max_private_prompt_len_h19(MAX_PRIVATE_RECIPIENTS)], &full, &mut r);
+        assert_eq!(payload.serialize().len(), MAX_AI_REQUEST_PAYLOAD_LEN_H19 - 4);
         assert_eq!(PrivateRequestEnvelope::parse(&payload.prompt).unwrap().recipients.len(), MAX_PRIVATE_RECIPIENTS);
     }
 
