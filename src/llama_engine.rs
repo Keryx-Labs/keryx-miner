@@ -105,6 +105,31 @@ type SeqReplayFn = unsafe extern "C" fn(
     *mut u32,
 ) -> c_int;
 
+type ReplayAllFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    c_int,
+    c_int,
+    *const u32,
+    *const u32,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u32,
+    *const u32,
+    *const u64,
+    *const u64,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u64,
+    *mut u8,
+    usize,
+    *mut u32,
+) -> c_int;
+
 pub(crate) const ABI: c_int = 16;
 /// Context kept for the block task while the context pad is resident.
 const TASK_CONTEXT_TOKENS: c_int = 64;
@@ -171,6 +196,7 @@ struct Engine {
     seq_configure: SeqConfigureFn,
     seq_roots: SeqRootsFn,
     seq_replay: SeqReplayFn,
+    replay_all: Option<ReplayAllFn>,
     decision_rows: DecisionRowsFn,
     last_logits: LastLogitsFn,
     tokenize: TokenizeFn,
@@ -580,6 +606,7 @@ pub fn ensure_loaded_with(gguf: &str, gpu: usize, canonical: bool) -> Result<u64
             seq_configure,
             seq_roots,
             seq_replay,
+            replay_all: sym::<ReplayAllFn>(lib, "keryx_llama_replay_all"),
             decision_rows,
             last_logits,
             tokenize,
@@ -1142,6 +1169,94 @@ pub fn seq_replay(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, spans: 
         co += n;
     }
     Ok(out)
+}
+
+/// Whether the engine hosting `gguf` on `gpu` replays both kinds of capture in one pass.
+pub fn has_replay_all(gguf: &str, gpu: usize) -> bool {
+    slot(gpu).lock().ok().and_then(|g| g.as_ref().map(|e| e.gguf == gguf && e.replay_all.is_some())).unwrap_or(false)
+}
+
+/// One replay to the end for leaf captures `caps` (as [`replay_multi`]) and sequence spans
+/// `spans` (as [`seq_replay`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replay_all(
+    gguf: &str,
+    gpu: usize,
+    tokens: &[i32],
+    n_prompt: u32,
+    caps: &[(u32, u32)],
+    slot_bytes: usize,
+    spans: &[(u32, u64, u64)],
+    max_chunks: u32,
+) -> Result<(Vec<Vec<u8>>, Vec<SeqCapture>), String> {
+    if caps.len() > REPLAY_MAX_CAPTURES || (!caps.is_empty() && (slot_bytes == 0 || slot_bytes > CAPTURE_CAP || !slot_bytes.is_multiple_of(4))) {
+        return Err("invalid replay request".to_string());
+    }
+    let slot = slot(gpu);
+    let mut g = slot.lock().map_err(|_| "engine slot poisoned".to_string())?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or_else(|| "no traced engine hosts this model".to_string())?;
+    let replay_all = e.replay_all.ok_or("the engine has no single-pass replay")?;
+    if !spans.is_empty() && e.seq_leaves == 0 {
+        return Err("no sequenced engine hosts this model".to_string());
+    }
+    ensure_full_context(e, gpu, tokens.len())?;
+    let e = &*e;
+    let pos: Vec<u32> = caps.iter().map(|c| c.0).collect();
+    let leaf: Vec<u32> = caps.iter().map(|c| c.1).collect();
+    let mut out = vec![0u8; caps.len() * slot_bytes];
+    let mut lens = vec![0u32; caps.len()];
+    let stream: Vec<u32> = spans.iter().map(|s| s.0).collect();
+    let lo: Vec<u64> = spans.iter().map(|s| s.1).collect();
+    let hi: Vec<u64> = spans.iter().map(|s| s.2).collect();
+    let total: usize = spans.iter().map(|s| (s.2 - s.1) as usize).sum();
+    let mut bytes = vec![0u8; total];
+    let mut span_lens = vec![0u64; spans.len()];
+    let mut cvs = vec![[0u8; 32]; spans.len() * max_chunks as usize];
+    let mut n_cvs = vec![0u32; spans.len()];
+    let _native = native();
+    let rc = unsafe {
+        replay_all(
+            e.model,
+            tokens.as_ptr(),
+            tokens.len() as c_int,
+            n_prompt as c_int,
+            pos.as_ptr(),
+            leaf.as_ptr(),
+            caps.len() as u32,
+            slot_bytes as u32,
+            out.as_mut_ptr(),
+            out.len(),
+            lens.as_mut_ptr(),
+            stream.as_ptr(),
+            lo.as_ptr(),
+            hi.as_ptr(),
+            spans.len() as u32,
+            max_chunks,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            span_lens.as_mut_ptr(),
+            cvs.as_mut_ptr() as *mut u8,
+            cvs.len() * 32,
+            n_cvs.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(engine_error(e, &format!("single-pass replay failed ({rc})")));
+    }
+    let leaves = if caps.is_empty() {
+        Vec::new()
+    } else {
+        out.chunks(slot_bytes).zip(&lens).map(|(c, &l)| c[..(l as usize).min(slot_bytes)].to_vec()).collect()
+    };
+    let (mut bo, mut co) = (0usize, 0usize);
+    let mut seq = Vec::with_capacity(spans.len());
+    for k in 0..spans.len() {
+        let (len, n) = (span_lens[k] as usize, n_cvs[k] as usize);
+        seq.push(SeqCapture { bytes: bytes[bo..bo + len].to_vec(), cvs: cvs[co..co + n].to_vec() });
+        bo += len;
+        co += n;
+    }
+    Ok((leaves, seq))
 }
 
 /// Replays a traced response up to `pos` and returns the bytes of leaves `leaf_x` and `leaf_y` there.

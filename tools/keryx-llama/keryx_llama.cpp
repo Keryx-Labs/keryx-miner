@@ -1233,6 +1233,48 @@ KERYX_EXPORT int keryx_llama_seq_replay(KeryxLlama* h, const int32_t* tokens, in
 #endif
 }
 
+// One replay of a traced response to its end for both kinds of capture: leaf `leaf[k]` at position
+// `pos[k]` as keryx_llama_replay_multi, and bytes `[lo[k], hi[k])` of sequence leaf `stream[k]` as
+// keryx_llama_seq_replay. Either list may be empty. Same return codes as keryx_llama_replay.
+KERYX_EXPORT int keryx_llama_replay_all(KeryxLlama* h, const int32_t* tokens, int n_tokens, int n_prompt,
+                                        const uint32_t* pos, const uint32_t* leaf, uint32_t n_caps, uint32_t slot_bytes,
+                                        uint8_t* out, size_t out_cap, uint32_t* lens,
+                                        const uint32_t* stream, const uint64_t* lo, const uint64_t* hi, uint32_t n_spans,
+                                        uint32_t max_chunks, uint8_t* bytes, size_t bytes_cap, uint64_t* span_lens,
+                                        uint8_t* cvs, size_t cvs_cap, uint32_t* n_cvs) {
+#ifdef __APPLE__
+    (void)h; (void)tokens; (void)n_tokens; (void)n_prompt; (void)pos; (void)leaf; (void)n_caps; (void)slot_bytes;
+    (void)out; (void)out_cap; (void)lens; (void)stream; (void)lo; (void)hi; (void)n_spans; (void)max_chunks;
+    (void)bytes; (void)bytes_cap; (void)span_lens; (void)cvs; (void)cvs_cap; (void)n_cvs;
+    return -1;
+#else
+    if (!h || !h->traced || !tokens || n_prompt <= 0 || n_tokens < n_prompt || (n_caps == 0 && n_spans == 0)) return -1;
+    if (n_caps > 0 && (!pos || !leaf || !out || !lens)) return -1;
+    if (n_spans > 0 && (!h->sequenced || !stream || !lo || !hi || !bytes || !span_lens || !cvs || !n_cvs)) return -1;
+    for (uint32_t k = 0; k < n_caps; k++) {
+        if (pos[k] >= (uint32_t)n_tokens) return -1;
+    }
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    if (n_spans > 0 && ggml_cuda_q8s_arm(h->gpu, stream, lo, hi, n_spans, max_chunks) != 0) return -5;
+    int rc = keryx_replay_begin(h, n_tokens);
+    if (rc != 0) return rc;
+    if (n_caps > 0 && ggml_cuda_q8c_arm_captures(h->gpu, pos, leaf, n_caps, slot_bytes) != 0) return -5;
+    rc = keryx_replay_to(h, tokens, n_prompt, (uint32_t)n_tokens - 1);
+    if (rc != 0) return rc;
+    if (n_caps > 0) {
+        rc = ggml_cuda_q8c_read_captures(h->gpu, out, out_cap, lens, n_caps);
+        if (rc != 0) return rc;
+    }
+    if (n_spans > 0) {
+        uint32_t n_leaves = 0;
+        std::vector<uint8_t> roots((size_t)2 * 1024 * 1024);
+        if (ggml_cuda_q8s_roots(h->gpu, roots.data(), roots.size(), &n_leaves) != 0) return -5;
+        if (ggml_cuda_q8s_read_captures(h->gpu, bytes, bytes_cap, span_lens, cvs, cvs_cap, n_cvs, n_spans) != 0) return -6;
+    }
+    return 0;
+#endif
+}
+
 // Runs one tiny graph on `gpu` so a library without kernels for that device fails here rather
 // than on the first request. ggml aborts the process on a missing kernel image: call from a
 // child process. Returns 0 on success.

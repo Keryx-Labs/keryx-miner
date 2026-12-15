@@ -1128,9 +1128,135 @@ fn prefix_self_check(spec: &ModelSpec, gguf: &str, dev_id: u32, tier: u8) -> Res
 }
 
 /// Replays a response once for the `wanted` `(position, leaf)` captures, checked against its trace.
+/// Captures and sequence spans of an opening replayed ahead of its pieces, in one pass.
+struct Prefetch {
+    caps: crate::trace::Captures,
+    spans: Vec<(crate::trace_seq::SpanPlan, Vec<u8>, Vec<[u8; 32]>)>,
+}
+
+thread_local! {
+    static PREFETCH: std::cell::RefCell<Option<Prefetch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clears the prefetch of the opening being built when dropped.
+struct PrefetchGuard;
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        PREFETCH.with(|p| p.borrow_mut().take());
+    }
+}
+
+/// `wanted` from the prefetch, when it holds all of them.
+fn prefetched_caps(wanted: &[(u32, u32)]) -> Option<crate::trace::Captures> {
+    PREFETCH.with(|p| {
+        let p = p.borrow();
+        let p = p.as_ref()?;
+        wanted.iter().map(|w| p.caps.get(w).map(|b| (*w, b.clone()))).collect()
+    })
+}
+
+/// Spans of `plans` cut from `kept`; `None` when one is not covered.
+fn spans_from(kept: &[(crate::trace_seq::SpanPlan, Vec<u8>, Vec<[u8; 32]>)], plans: &[crate::trace_seq::SpanPlan]) -> Option<Vec<crate::llama_engine::SeqCapture>> {
+    plans
+        .iter()
+        .map(|p| {
+            let (root, bytes, cvs) = kept.iter().find(|(r, _, _)| r.leaf == p.leaf && r.total == p.total && r.lo <= p.lo && p.hi <= r.hi)?;
+            let bytes = bytes.get((p.lo - root.lo) as usize..(p.hi - root.lo) as usize)?.to_vec();
+            Some(crate::llama_engine::SeqCapture { bytes, cvs: cvs.clone() })
+        })
+        .collect()
+}
+
+/// Replays at once the captures and spans the pieces of an opening will ask for: the chain points,
+/// the attention root, the recurrent point and the decision rows. Pieces whose draws depend on
+/// a replay keep their own. Nothing is prefetched when the engine cannot or the replay fails.
+#[allow(clippy::too_many_arguments)]
+fn prefetch_opening(
+    gguf: &str,
+    dev_id: u32,
+    m: &crate::trace::TierManifest,
+    pctx: &keryx_verifiable_inference::prefix::PrefixCtx,
+    trace: &crate::trace::ResponseTrace,
+    seed: &[u8; 32],
+    decision: Option<&keryx_verifiable_inference::decision::DecisionCtx>,
+) -> PrefetchGuard {
+    use crate::trace::leaf_cap;
+    let guard = PrefetchGuard;
+    if !crate::llama_engine::has_replay_all(gguf, dev_id as usize) {
+        return guard;
+    }
+    let rec = &trace.record;
+    let mut caps: Vec<(u32, u32, usize)> = Vec::new();
+    let mut plans: Vec<crate::trace_seq::SpanPlan> = Vec::new();
+    if let Some(d) = crate::trace::draw_chain(m, pctx, rec, seed) {
+        caps.extend(d.captures(m.n_products as u64).into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+    }
+    if trace.seq.is_some() && crate::trace_dsv41::draw_comp_attn(m, rec, seed).is_none() {
+        if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed).filter(|d| d.dsa.is_none()) {
+            caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+            plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
+        }
+        if m.chain.is_some_and(|c| c.n_recur > 0) {
+            if let Some(d) = crate::trace_seq::draw_recur(m, rec, seed) {
+                caps.extend(d.captures().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+                plans.extend(d.spans(m, rec.n_pos as u64).unwrap_or_default());
+            }
+        }
+    }
+    if let Some(dctx) = decision {
+        let (leaf, width) = (2 * dctx.head_rank + 1, 4 * m.entry(dctx.head_rank as u64).m as usize);
+        caps.extend(crate::trace::decision_positions(&trace.tokens, rec.n_prompt, dctx).into_iter().map(|t| (t, leaf, width)));
+    }
+    caps.sort_unstable();
+    caps.dedup_by_key(|c| (c.0, c.1));
+    let (groups, at) = crate::trace_seq::merge_spans(&plans);
+    let max_chunks = crate::trace_seq::max_chunks(&plans);
+    let started = Instant::now();
+    let mut got = Prefetch { caps: Default::default(), spans: Vec::new() };
+    let mut passes = 0;
+    let chunks: Vec<&[(u32, u32, usize)]> = if caps.is_empty() { vec![&[]] } else { caps.chunks(crate::llama_engine::REPLAY_MAX_CAPTURES).collect() };
+    for (i, chunk) in chunks.iter().enumerate() {
+        let spans_now: &[(u32, u64, u64)] = if i == 0 { &groups } else { &[] };
+        if chunk.is_empty() && spans_now.is_empty() {
+            continue;
+        }
+        let slot = chunk.iter().map(|c| c.2).max().unwrap_or(0).div_ceil(4) * 4;
+        let wanted: Vec<(u32, u32)> = chunk.iter().map(|c| (c.0, c.1)).collect();
+        let result = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &wanted, slot.max(4), spans_now, max_chunks);
+        let (leaves, seq) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("Trace: single-pass replay of the opening failed ({e}); the pieces replay on their own");
+                return guard;
+            }
+        };
+        passes += 1;
+        got.caps.extend(chunk.iter().zip(leaves).map(|(c, b)| ((c.0, c.1), b[..b.len().min(c.2)].to_vec())));
+        if !spans_now.is_empty() {
+            let Some(split) = crate::trace_seq::split_captures(&plans, &groups, &at, seq) else {
+                log::warn!("Trace: single-pass replay returned spans out of range; the pieces replay on their own");
+                return guard;
+            };
+            got.spans.extend(plans.iter().zip(split).map(|(p, c)| (*p, c.bytes, c.cvs)));
+        }
+    }
+    log::info!(
+        "Trace: opening replayed in {passes} pass(es) for {} capture(s) and {} span(s) in {:.0} s",
+        got.caps.len(),
+        got.spans.len(),
+        started.elapsed().as_secs_f64()
+    );
+    PREFETCH.with(|p| *p.borrow_mut() = Some(got));
+    guard
+}
+
 fn replay_captures(gguf: &str, dev_id: u32, m: &crate::trace::TierManifest, trace: &crate::trace::ResponseTrace, wanted: &[(u32, u32)]) -> Result<crate::trace::Captures, String> {
     use crate::trace::{captures_match, leaf_cap, Captures};
     let rec = &trace.record;
+    if let Some(caps) = prefetched_caps(wanted).filter(|caps| captures_match(rec, caps)) {
+        return Ok(caps);
+    }
     let slot = wanted.iter().map(|&(_, l)| leaf_cap(m, l)).max().unwrap_or(0).div_ceil(4) * 4;
     let bytes = crate::llama_engine::replay_multi(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, wanted, slot)
         .map_err(|e| format!("{e} for captures {wanted:?}"))?;
@@ -1143,13 +1269,53 @@ fn replay_captures(gguf: &str, dev_id: u32, m: &crate::trace::TierManifest, trac
 
 /// Replays a response for the sequence spans of `plans`, one capture per leaf range.
 fn replay_spans(gguf: &str, dev_id: u32, trace: &crate::trace::ResponseTrace, plans: &[crate::trace_seq::SpanPlan]) -> Result<Vec<crate::llama_engine::SeqCapture>, String> {
+    if let Some(spans) = PREFETCH.with(|p| p.borrow().as_ref().and_then(|p| spans_from(&p.spans, plans))) {
+        return Ok(spans);
+    }
     let (groups, at) = crate::trace_seq::merge_spans(plans);
     let caps = crate::llama_engine::seq_replay(gguf, dev_id as usize, &trace.tokens, trace.record.n_prompt, &groups, crate::trace_seq::max_chunks(plans))?;
     crate::trace_seq::split_captures(plans, &groups, &at, caps).ok_or_else(|| "sequence capture out of range".to_string())
 }
 
+/// Captures and cache spans of the root attention phase of a response, reused by its later phases.
+struct AttnReplay {
+    caps: crate::trace::Captures,
+    spans: Vec<(crate::trace_seq::SpanPlan, Vec<u8>, Vec<[u8; 32]>)>,
+}
+
+/// Root replays kept, by response and draw seed.
+const ATTN_REPLAYS_KEPT: usize = 8;
+
+fn attn_replays() -> &'static std::sync::Mutex<Vec<(([u8; 32], [u8; 32]), std::sync::Arc<AttnReplay>)>> {
+    static REPLAYS: OnceLock<std::sync::Mutex<Vec<(([u8; 32], [u8; 32]), std::sync::Arc<AttnReplay>)>>> = OnceLock::new();
+    REPLAYS.get_or_init(Default::default)
+}
+
+fn attn_replay_get(key: &([u8; 32], [u8; 32])) -> Option<std::sync::Arc<AttnReplay>> {
+    attn_replays().lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, r)| r.clone())
+}
+
+fn attn_replay_put(key: ([u8; 32], [u8; 32]), replay: AttnReplay) {
+    if let Ok(mut kept) = attn_replays().lock() {
+        kept.retain(|(k, _)| *k != key);
+        if kept.len() >= ATTN_REPLAYS_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, std::sync::Arc::new(replay)));
+    }
+}
+
+fn attn_replay_drop(key: &([u8; 32], [u8; 32])) -> bool {
+    attn_replays().lock().map(|mut kept| {
+        let n = kept.len();
+        kept.retain(|(k, _)| k != key);
+        kept.len() != n
+    }).unwrap_or(false)
+}
+
 /// The attention opening of the draw of `seed` at the phase of `path`, `prev` the partials of the
-/// previous phase, checked as the node checks it.
+/// previous phase, checked as the node checks it. A phase after the root reuses the root replay
+/// when it is kept, and replays again if that fails.
 #[allow(clippy::too_many_arguments)]
 fn open_attention(
     gguf: &str,
@@ -1161,6 +1327,28 @@ fn open_attention(
     index: &crate::pom::WeightIndex,
     path: &[u64],
     prev: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    match open_attention_with(gguf, dev_id, m, trace, seed, response_txid, index, path, prev, true) {
+        Err(e) if !path.is_empty() && attn_replay_drop(&(response_txid, *seed)) => {
+            log::warn!("Trace: attention phase {path:?} from the kept replay failed ({e}); replaying");
+            open_attention_with(gguf, dev_id, m, trace, seed, response_txid, index, path, prev, false)
+        }
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_attention_with(
+    gguf: &str,
+    dev_id: u32,
+    m: &crate::trace::TierManifest,
+    trace: &crate::trace::ResponseTrace,
+    seed: &[u8; 32],
+    response_txid: [u8; 32],
+    index: &crate::pom::WeightIndex,
+    path: &[u64],
+    prev: Option<&[u8]>,
+    reuse: bool,
 ) -> Result<Vec<u8>, String> {
     use crate::trace_seq::{attn_opening, draw_attn, seq_response_ctx};
     use keryx_verifiable_inference::attn_blocks::{encode_partials, partials_root, pick_partials, pick_pruned_partials, PrunedTree};
@@ -1176,9 +1364,23 @@ fn open_attention(
         let bytes = sel.get(&(d.t as u32, leaf)).ok_or("no selection capture")?;
         d.keep = Some(keryx_verifiable_inference::chain::dsa_attended(&dsa, d.t, bytes).ok_or("selection out of shape")?);
     }
-    let caps = replay_captures(gguf, dev_id, m, trace, &d.captures(path).ok_or("no attention captures")?)?;
+    let key = (response_txid, *seed);
+    let wanted = d.captures(path).ok_or("no attention captures")?;
     let plans = d.spans(m, rec.n_pos as u64, path).ok_or("no attention spans")?;
-    let spans = replay_spans(gguf, dev_id, trace, &plans)?;
+    let kept = (reuse && !path.is_empty() && d.dsa.is_none()).then(|| attn_replay_get(&key)).flatten();
+    let from_kept = kept.as_deref().and_then(|r| spans_from(&r.spans, &plans).map(|spans| (r, spans)));
+    let (caps, spans) = match from_kept {
+        Some((r, spans)) => {
+            let missing: Vec<(u32, u32)> = wanted.iter().copied().filter(|w| !r.caps.contains_key(w)).collect();
+            let mut caps: crate::trace::Captures = wanted.iter().filter_map(|w| r.caps.get(w).map(|b| (*w, b.clone()))).collect();
+            if !missing.is_empty() {
+                caps.extend(replay_captures(gguf, dev_id, m, trace, &missing)?);
+            }
+            log::info!("Trace: attention phase {path:?} from the kept replay ({} capture(s) replayed)", missing.len());
+            (caps, spans)
+        }
+        None => (replay_captures(gguf, dev_id, m, trace, &wanted)?, replay_spans(gguf, dev_id, trace, &plans)?),
+    };
     let full = attn_opening(m, rec, seq, index, &d, &caps, &spans, response_txid, path, prev).map_err(|e| format!("{e} (slot {}, head {}, t {}, path {path:?})", d.slot, d.head, d.t))?;
     let ctx = m.chain.ok_or("no stage-2 context")?;
     let (tier, resp) = (m.tier_ctx(index), seq_response_ctx(rec, seq));
@@ -1206,6 +1408,10 @@ fn open_attention(
         d.phase_fields(&full, path, partials)
     };
     verify(&op).map_err(|e| format!("attention phase {e:?} at layer {}, position {}, path {path:?}", d.layer, d.t))?;
+    if path.is_empty() && d.dsa.is_none() && !d.leaf(path) {
+        let spans = plans.iter().zip(spans).map(|(p, c)| (*p, c.bytes, c.cvs)).collect();
+        attn_replay_put(key, AttnReplay { caps, spans });
+    }
     let body = op.encode();
     if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
         return Err(format!("attention opening of {} B over the cap (path {path:?}; {})", body.len(), attn_size_breakdown(&op, body.len())));
@@ -1327,6 +1533,31 @@ fn chain_parts(body: Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
 /// the attention rule when the tier has such layers, then the residual one.
 #[allow(clippy::too_many_arguments)]
 fn open_pieces(
+    gguf: &str,
+    dev_id: u32,
+    m: &crate::trace::TierManifest,
+    pctx: &keryx_verifiable_inference::prefix::PrefixCtx,
+    trace: &crate::trace::ResponseTrace,
+    seed: &[u8; 32],
+    request_hash: &[u8; 32],
+    response_txid: [u8; 32],
+    index: &crate::pom::WeightIndex,
+    decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let prefetch = prefetch_opening(gguf, dev_id, m, pctx, trace, seed, decision.as_ref());
+    let used = PREFETCH.with(|p| p.borrow().is_some());
+    match open_pieces_with(gguf, dev_id, m, pctx, trace, seed, request_hash, response_txid, index, decision) {
+        Err(e) if used => {
+            drop(prefetch);
+            log::warn!("Trace: opening from the single-pass replay failed ({e}); replaying piece by piece");
+            open_pieces_with(gguf, dev_id, m, pctx, trace, seed, request_hash, response_txid, index, decision)
+        }
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_pieces_with(
     gguf: &str,
     dev_id: u32,
     m: &crate::trace::TierManifest,
@@ -1513,7 +1744,10 @@ fn open_decision(
     let mut ys = Vec::with_capacity(positions.len());
     for group in positions.chunks(crate::llama_engine::REPLAY_MAX_CAPTURES) {
         let caps: Vec<(u32, u32)> = group.iter().map(|&t| (t, leaf)).collect();
-        ys.extend(crate::llama_engine::replay_multi(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &caps, width)?);
+        match prefetched_caps(&caps) {
+            Some(got) => ys.extend(caps.iter().map(|c| got[c].clone())),
+            None => ys.extend(crate::llama_engine::replay_multi(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &caps, width)?),
+        }
     }
     crate::trace::decision_opening(m, trace, dctx, seed, response_txid, &ys)
 }
