@@ -560,7 +560,7 @@ pub enum Tier {
     Default,
     High,
     VeryHigh,
-    /// 64 GB class: tier 5 from the H19 gate, the tier-4 model before it.
+    /// 48 GB class: tier 5 from the H19 gate, the tier-4 model before it.
     Ultra,
     /// 80 GB class, from the H18 gate.
     VeryUltra,
@@ -570,7 +570,7 @@ pub enum Tier {
     VeryMax,
 }
 
-/// Lineup tier a hardware `tier` mines at `daa`. Before the H19 gate the 64 GB class mines tier 4
+/// Lineup tier a hardware `tier` mines at `daa`. Before the H19 gate the 48 GB class mines tier 4
 /// and the larger classes the tier below their own.
 pub fn lineup_index(tier: Tier, daa: u64) -> u8 {
     let t = tier as u8;
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, GEMMA_4_26B_A4B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, INKLING_2_MINI.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryHigh).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
-        // the 64 GB class mines tier 4 until H19, the larger classes the tier below their own
+        // the 48 GB class mines tier 4 until H19, the larger classes the tier below their own
         assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
         assert_eq!(pom_model_for_tier(daa - 1, Tier::Ultra).unwrap().model_id, KIMI_LINEAR_48B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryUltra).unwrap().model_id, LING_3_2_AIR.model_id);
