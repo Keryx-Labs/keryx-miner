@@ -349,6 +349,12 @@ mod tests {
     }
 
     #[test]
+    fn upload_timeout_grows_with_the_record() {
+        assert_eq!(upload_timeout(0).as_secs(), 300);
+        assert_eq!(upload_timeout(32 << 20).as_secs(), 300 + 1024);
+    }
+
+    #[test]
     fn opening_parses_and_answers() {
         let (rh, tx, seed) = ("AB".repeat(32), "cd".repeat(32), "ef".repeat(32));
         let o = AiOpening::parse(&[json!(rh), json!(tx), json!(seed)]).unwrap();
@@ -365,12 +371,20 @@ mod tests {
     }
 }
 
+/// Slowest upload rate a record send must allow for, in bytes per second.
+const UPLOAD_FLOOR_BYTES_PER_SEC: u64 = 32 * 1024;
+
+/// Time allowed to send a record of `len` bytes.
+fn upload_timeout(len: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(300 + len as u64 / UPLOAD_FLOOR_BYTES_PER_SEC)
+}
+
 /// POSTs a trace record to `{url}/{request_hash}`. Blocking.
 pub(super) fn upload_record(url: &str, request_hash_hex: &str, blob: &[u8]) -> Result<u16, String> {
     let target = format!("{}/{}", url.trim_end_matches('/'), request_hash_hex.to_ascii_lowercase());
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(300))
+        .timeout(upload_timeout(blob.len()))
         .build();
     let mut last = String::new();
     for attempt in 1..=UPLOAD_ATTEMPTS {
