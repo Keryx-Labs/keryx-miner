@@ -106,6 +106,8 @@ const AI_BACKFILL_WINDOW_DAA: u64 = 6_000;
 
 /// Backfill GetBlock requests kept in flight.
 const AI_BACKFILL_INFLIGHT: usize = 32;
+/// DAA a backfill after a reconnect starts below the last DAA the previous connection knew.
+const AI_BACKFILL_RESUME_MARGIN_DAA: u64 = 600;
 
 /// Seconds between AiResponse resubmissions while the mempool has not accepted it.
 const AI_RESPONSE_RETRY_SECS: u64 = 3;
@@ -663,6 +665,8 @@ pub struct KeryxdHandler {
     backfill_queue: VecDeque<String>,
     backfill_pending: std::collections::HashSet<String>,
     backfill_visited: std::collections::HashSet<String>,
+    /// Lowest cutoff a new backfill may take, set when a previous connection already scanned.
+    backfill_floor_daa: Option<u64>,
 
     /// In-flight LLM inference for a queued request.
     inference_rx: Option<InferenceJob>,
@@ -796,6 +800,8 @@ pub struct KeryxdHandler {
     served_requests: std::collections::HashMap<String, String>,
     /// FIFO eviction order of `served_requests`.
     served_requests_order: VecDeque<String>,
+    /// Answer window end the node gave for each request this rig started, by request hash.
+    request_windows: std::collections::HashMap<String, u64>,
     /// Request hashes of pending burns already attributed in the log.
     strike_burns_reported: std::collections::HashSet<String>,
 
@@ -828,10 +834,13 @@ impl Client for KeryxdHandler {
                 self.last_message = std::time::Instant::now();
             }
             match maybe_msg {
-                Some(Some(m)) => match m.payload {
-                    Some(payload) => self.handle_message(payload, miner).await?,
-                    None => warn!("keryxd message payload is empty"),
-                },
+                Some(Some(m)) => {
+                    match m.payload {
+                        Some(payload) => self.handle_message(payload, miner).await?,
+                        None => warn!("keryxd message payload is empty"),
+                    }
+                    self.release_persisted_responses().await?;
+                }
                 Some(None) => break, // stream closed by node
                 None => {
                     let silent = self.last_message.elapsed();
@@ -992,6 +1001,7 @@ impl KeryxdHandler {
             backfill_queue: VecDeque::new(),
             backfill_pending: std::collections::HashSet::new(),
             backfill_visited: std::collections::HashSet::new(),
+            backfill_floor_daa: None,
             inference_rx: None,
             pending_traces: restored_traces,
             chain_log: VecDeque::new(),
@@ -1043,6 +1053,7 @@ impl KeryxdHandler {
             stats: None,
             misses_seen: std::collections::HashSet::new(),
             served_requests,
+            request_windows: std::collections::HashMap::new(),
             served_requests_order,
             strike_burns_reported: std::collections::HashSet::new(),
             ai_skipped_unready: std::collections::HashSet::new(),
@@ -1086,6 +1097,14 @@ impl KeryxdHandler {
         self.publish_rx = parked.publish;
         self.ai_response_inflight.extend(parked.responses);
         self.ai_request_txids.extend(parked.request_txids);
+        let backfill = parked.backfill;
+        self.backfill_floor_daa = backfill.floor;
+        if !backfill.queue.is_empty() {
+            info!("Inference: resuming the backfill ({} blocks left) across the reconnect", backfill.queue.len());
+            self.backfill_cutoff_daa = backfill.floor;
+            self.backfill_queue = backfill.queue;
+            self.backfill_visited = backfill.visited;
+        }
     }
 
     fn create_block_channel(
@@ -1823,7 +1842,12 @@ impl KeryxdHandler {
             let retry = Some(entry.clone());
             let (stable_id, request_hash, model_id, prompt, prompt_len, max_tokens, private) = entry;
             self.request_queued_at.remove(&stable_id);
-            self.request_checks.remove(&stable_id);
+            if let Some((true, window_end, _)) = self.request_checks.remove(&stable_id).filter(|c| c.1 > 0) {
+                if self.request_windows.len() >= SERVED_REQUESTS_KEPT {
+                    self.request_windows.clear();
+                }
+                self.request_windows.insert(hex::encode(request_hash), window_end);
+            }
             self.request_undrawn.remove(&stable_id);
             let (tx_done, rx_done) = oneshot::channel::<(Option<keryx_miner::llm::Generated>, f64, bool)>();
             let traced = self.last_known_daa >= keryx_miner::pom::verifiable_inference_activation_daa();
@@ -2193,7 +2217,7 @@ impl KeryxdHandler {
         }
         let now = std::time::Instant::now();
         let daa = self.last_known_daa;
-        let mut resend: Vec<crate::proto::RpcTransaction> = Vec::new();
+        let mut resend: Vec<(u64, crate::proto::RpcTransaction)> = Vec::new();
         self.opening_inflight.retain(|txid, o| {
             if daa > o.deadline_daa + keryx_miner::trace::OPENING_BACKLOG_CAP_DAA {
                 warn!("Trace: opening {} of response {} missed its window", txid, o.response_txid);
@@ -2205,10 +2229,11 @@ impl KeryxdHandler {
             }
             o.attempts += 1;
             o.last = now;
-            resend.push(o.tx.clone());
+            resend.push((o.deadline_daa, o.tx.clone()));
             true
         });
-        for tx in resend {
+        resend.sort_by_key(|(deadline, _)| *deadline);
+        for (_, tx) in resend {
             self.client_send(KaspadMessage::submit_transaction(tx)).await?;
         }
         Ok(())
@@ -2971,7 +2996,7 @@ impl KeryxdHandler {
             return;
         }
         let Some(header) = header else { return };
-        let cutoff = header.daa_score.saturating_sub(AI_BACKFILL_WINDOW_DAA);
+        let cutoff = header.daa_score.saturating_sub(AI_BACKFILL_WINDOW_DAA).max(self.backfill_floor_daa.unwrap_or(0));
         self.backfill_cutoff_daa = Some(cutoff);
         if let Some(level0) = header.parents.first() {
             for hash in &level0.parent_hashes {
@@ -3321,10 +3346,20 @@ impl KeryxdHandler {
             }
             let request = &burn.request_hash[..burn.request_hash.len().min(16)];
             match cause {
-                StrikeCause::AnsweredHere(txid) => warn!(
-                    "service-bond: miss #{} on request {}… — THIS rig answered it (response {}); check this rig's audit openings for that response",
-                    burn.consecutive_misses, request, txid
-                ),
+                StrikeCause::AnsweredHere(txid) => {
+                    let window_end = self.request_windows.get(&burn.request_hash.to_ascii_lowercase()).copied();
+                    let submitted = self.pending_traces.get(&txid).map(|p| p.submitted_daa);
+                    match window_end.zip(submitted).filter(|(end, sub)| sub >= end) {
+                        Some((end, sub)) => warn!(
+                            "service-bond: miss #{} on request {}… — THIS rig answered it (response {}), but the answer arrived after the window (sent at daa {}, window ended at daa {})",
+                            burn.consecutive_misses, request, txid, sub, end
+                        ),
+                        None => warn!(
+                            "service-bond: miss #{} on request {}… — THIS rig answered it (response {}); check this rig's audit openings for that response",
+                            burn.consecutive_misses, request, txid
+                        ),
+                    }
+                }
                 StrikeCause::DroppedHere => warn!(
                     "service-bond: miss #{} on request {}… — THIS rig queued the request but did not answer it (it may have been waiting behind another rig of the same payout address)",
                     burn.consecutive_misses, request
@@ -3900,7 +3935,20 @@ impl Drop for KeryxdHandler {
                 self.ai_response_inflight.insert(txid, (tx, 1, std::time::Instant::now()));
             }
         }
+        let backfill = match self.backfill_cutoff_daa {
+            None => ParkedBackfill { floor: self.backfill_floor_daa, ..Default::default() },
+            Some(_) if self.backfill_queue.is_empty() && self.backfill_pending.is_empty() => ParkedBackfill {
+                floor: Some(self.last_known_daa.saturating_sub(AI_BACKFILL_RESUME_MARGIN_DAA)),
+                ..Default::default()
+            },
+            Some(cutoff) => {
+                let mut queue: VecDeque<String> = self.backfill_pending.drain().collect();
+                queue.extend(std::mem::take(&mut self.backfill_queue));
+                ParkedBackfill { floor: Some(cutoff), queue, visited: std::mem::take(&mut self.backfill_visited) }
+            }
+        };
         let parked = Parked {
+            backfill,
             queue: std::mem::take(&mut self.ai_request_queue),
             inference: self.inference_rx.take(),
             replay: self.replay_rx.take(),
@@ -3921,6 +3969,7 @@ impl Drop for KeryxdHandler {
             || !parked.request_txids.is_empty()
             || !parked.answered.is_empty()
             || !parked.seen.is_empty()
+            || parked.backfill.floor.is_some()
         {
             *PARKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(parked);
         }
@@ -3930,7 +3979,16 @@ impl Drop for KeryxdHandler {
 type QueuedRequest = (String, [u8; 32], [u8; 32], String, u32, usize, Option<PrivateRequest>);
 
 /// Request queue and in-flight work left by a closed connection.
+/// Backfill progress carried across a reconnect.
+#[derive(Default)]
+struct ParkedBackfill {
+    floor: Option<u64>,
+    queue: VecDeque<String>,
+    visited: std::collections::HashSet<String>,
+}
+
 struct Parked {
+    backfill: ParkedBackfill,
     queue: VecDeque<QueuedRequest>,
     inference: Option<InferenceJob>,
     replay: Option<ReplayJob>,
