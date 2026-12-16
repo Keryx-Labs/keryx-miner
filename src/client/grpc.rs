@@ -1406,11 +1406,10 @@ impl KeryxdHandler {
             return Ok(());
         }
         self.prompt_fetch = None;
-        let draw_era = self.last_known_daa >= keryx_miner::pom::h19_activation_daa();
         let now = std::time::Instant::now();
         let next = self.ai_request_queue.iter().find(|(sid, _, _, _, _, _, private)| {
             matches!(private, Some(PrivateRequest::Parts(_)))
-                && (!draw_era || !self.node_checks_requests || self.request_checks.get(sid).is_some_and(|c| c.0))
+                && !self.draw_pending(sid)
                 && self.prompt_fetched_at.get(sid).is_none_or(|at| now.saturating_duration_since(*at).as_secs() >= PROMPT_FETCH_SECS)
         });
         let Some((sid, request_hash, ..)) = next else { return Ok(()) };
@@ -1723,9 +1722,19 @@ impl KeryxdHandler {
     fn own_request(&self) -> Option<usize> {
         let now = std::time::Instant::now();
         (0..self.ai_request_queue.len()).find(|&i| {
-            self.ai_request_queue.get(i).is_some_and(|(sid, ..)| !self.request_closed(sid) && !self.retry_waiting(sid, now))
+            self.ai_request_queue
+                .get(i)
+                .is_some_and(|(sid, ..)| !self.request_closed(sid) && !self.retry_waiting(sid, now) && !self.draw_pending(sid))
                 && (self.request_rank(i) == 0 || self.request_startable(i, now))
         })
+    }
+
+    /// Whether the node has not yet drawn this rig's identity for `sid` under the service draw.
+    fn draw_pending(&self, sid: &str) -> bool {
+        let node_checks = self.node_checks_requests || (self.node_awaited_openings && self.escrow_pubkey.is_some());
+        node_checks
+            && self.last_known_daa >= keryx_miner::pom::h19_activation_daa()
+            && !self.request_checks.get(sid).is_some_and(|c| c.0)
     }
 
     /// Whether the request `sid` waits out its delay after a transient failure.
@@ -1743,20 +1752,19 @@ impl KeryxdHandler {
         if self.ai_request_queue.get(index).is_some_and(|q| matches!(q.6, Some(PrivateRequest::Parts(_)))) {
             return false;
         }
+        let Some(q) = self.ai_request_queue.get(index) else { return false };
+        let sid = &q.0;
+        if self.draw_pending(sid) {
+            return false;
+        }
         if !self.node_checks_requests {
             return true;
         }
-        let Some(q) = self.ai_request_queue.get(index) else { return false };
-        let sid = &q.0;
         let queued = self.request_queued_at.get(sid).copied().unwrap_or(now);
         let work = self.request_work_daa(q);
         let rank = self.request_rank(index);
         let delay = std::time::Duration::from_secs(rank as u64 * (work / 10 + SIBLING_MARGIN_SECS));
         if self.request_closed(sid) {
-            return false;
-        }
-        // under the service draw only a drawn identity answers
-        if self.last_known_daa >= keryx_miner::pom::h19_activation_daa() && !self.request_checks.get(sid).is_some_and(|c| c.0) {
             return false;
         }
         if rank == 0 {
