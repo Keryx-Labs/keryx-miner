@@ -1840,15 +1840,25 @@ fn verify_chain_parts(body: &[u8], sent: &[Vec<u8>]) -> Result<(), String> {
     if seen.iter().all(|&s| s == 0b11) && prefix == 1 { Ok(()) } else { Err("stage-2 parts miss a point".to_string()) }
 }
 
+/// Stage-2 manifest of `tier` under the rules of a request accepted at the current DAA.
+fn self_check_manifest(tier: u8, attention: bool) -> Option<crate::trace::TierManifest> {
+    use crate::trace::TierManifest;
+    let mut m = if attention { TierManifest::for_attn(tier)? } else { TierManifest::for_chain(tier)? };
+    if let Some(c) = &mut m.chain {
+        c.output_role_feed = crate::pom_gpu::era_daa() >= crate::pom::h19_activation_daa();
+    }
+    Some(m)
+}
+
 /// Traces a fixed prompt under the stage-2 manifest, then opens and verifies it under two seeds
 /// as the node would.
 fn chain_self_check(spec: &ModelSpec, gguf: &str, dev_id: u32, tier: u8, attention: bool) -> Result<(), String> {
-    use crate::trace::{chain_ctx, prefix_tokens, ResponseTrace, SeqTrace, TierManifest, TraceRecord, STAGE_CHAIN};
+    use crate::trace::{chain_ctx, prefix_tokens, ResponseTrace, SeqTrace, TraceRecord, STAGE_CHAIN};
     let key = if attention { STAGE_CHAIN | 0x80 } else { STAGE_CHAIN };
     if PREFIX_CHECKED.lock().unwrap().contains(&(gguf.to_string(), dev_id, key)) {
         return Ok(());
     }
-    let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
+    let m = self_check_manifest(tier, attention).ok_or("no stage-2 manifest")?;
     let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
     m.chain.ok_or("no stage-2 context")?;
     let (head, rest) = format_prompt_parts(spec.name, "Reply with one word.").ok_or("no prefix template")?;
@@ -1885,7 +1895,7 @@ fn decision_self_check(
     attention: bool,
     dctx: keryx_verifiable_inference::decision::DecisionCtx,
 ) -> Result<(), String> {
-    use crate::trace::{chain_ctx, TierManifest, STAGE_CHAIN};
+    use crate::trace::{chain_ctx, STAGE_CHAIN};
     use keryx_verifiable_inference::decision::{verify_decision_opening, DecisionOption, DecisionRequest, QuestionType};
     use keryx_verifiable_inference::opening::DecisionOpening;
     let key = if attention { STAGE_CHAIN | 0xC0 } else { STAGE_CHAIN | 0x40 };
@@ -1905,7 +1915,7 @@ fn decision_self_check(
     let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
     let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention, read_cap: None };
     let (answer, trace) = run_decision(gguf, dev_id, &decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
-    let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
+    let m = self_check_manifest(tier, attention).ok_or("no stage-2 manifest")?;
     let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
     let ctx = m.chain.ok_or("no stage-2 context")?;
     let index = weight_index(spec, gguf).ok_or("no possession index")?;

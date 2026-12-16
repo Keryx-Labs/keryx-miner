@@ -1960,6 +1960,11 @@ pub fn set_device_tier(device_id: u32, tier: crate::models::Tier) {
 /// lineup. Called each tick from the loop, so a miner upgraded before a gate crosses over on its own.
 static ERA_DAA: AtomicU64 = AtomicU64::new(0);
 
+/// Highest DAA the mining loop has reported; 0 before the first tick.
+pub fn era_daa() -> u64 {
+    ERA_DAA.load(Ordering::Acquire)
+}
+
 pub fn advance_mining_tier_if_due(daa: u64) {
     let daa = ERA_DAA.fetch_max(daa, Ordering::AcqRel).max(daa);
     if inference_paused() {
