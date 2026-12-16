@@ -1602,11 +1602,11 @@ const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
 /// Mainnet H18 gate. MUST equal the node's `H18_ACTIVATION_DAA`.
 pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
-const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
+const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
 /// Mainnet H19 gate, not scheduled. MUST equal the node's mainnet `h19_activation`.
 pub const H19_ACTIVATION_DAA: u64 = u64::MAX;
 /// Testnet H19 gate. MUST equal the node's `TESTNET_H19_ACTIVATION_DAA`.
-const TESTNET_H19_ACTIVATION_DAA: u64 = 128_000;
+const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
 
 /// Picks the gate value for the selected network (`--testnet`).
 #[inline(always)]
