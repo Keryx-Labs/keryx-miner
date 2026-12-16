@@ -866,6 +866,25 @@ pub fn audited(seed: &Hash) -> bool {
 const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35, 35];
 /// Most answer tokens each H19 tier counts. MUST equal the node's `AI_REQUEST_MAX_TOKENS_CAPS_H19`.
 const MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768, 32_768];
+/// Price of each H19 tier, in 1e-8 USD per 1 000 sealed prompt bytes. MUST equal the node's
+/// `INFERENCE_PRICES_H19`.
+const PRICES_H19: &[u64] = &[500, 800, 1_000, 1_300, 1_600, 1_700, 1_900, 2_200, 2_500];
+/// Sealed prompt bytes a request pays for, at least; an answer token costs `ANSWER_PRICE_FACTOR` bytes.
+const PRICE_MIN_BYTES: u64 = 1_000;
+const ANSWER_PRICE_FACTOR: u64 = 6;
+/// KRX per USD from which a drawn miner must answer.
+const GUARANTEED_KRX_PER_USD: u64 = 1_000;
+
+/// Least `inference_reward`, in sompi, that obligates the miners of H19 `tier` to answer a
+/// request of `sealed_len` prompt bytes asking for `max_tokens`. Mirror of the node's
+/// `inference_reward_guaranteed_h19`.
+pub fn guaranteed_reward_h19(tier: u8, sealed_len: usize, max_tokens: u32) -> Option<u64> {
+    let per_kilobyte = *PRICES_H19.get(tier as usize)?;
+    let units = (sealed_len as u64).max(PRICE_MIN_BYTES) + max_tokens as u64 * ANSWER_PRICE_FACTOR;
+    let price = (per_kilobyte * GUARANTEED_KRX_PER_USD * units).div_ceil(1_000);
+    Some(price - price.div_ceil(10))
+}
+
 /// Generations a first opening and an attention phase are each allowed from H19.
 const FIRST_OPENING_GENERATIONS: u64 = 3;
 const PHASE_GENERATIONS: u64 = 2;
@@ -2190,6 +2209,13 @@ pub fn opening_signature_message(body: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guaranteed_reward_matches_the_node() {
+        assert_eq!(guaranteed_reward_h19(8, 0, 32_768), Some(444_618_000));
+        assert_eq!(guaranteed_reward_h19(8, 64_000, 0), Some(144_000_000));
+        assert_eq!(guaranteed_reward_h19(9, 1_000, 0), None);
+    }
 
     /// A position of the tier-5 attention manifest holds its selection leaves before the meta
     /// leaf, as many as the engine writes.

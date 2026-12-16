@@ -1260,6 +1260,7 @@ async fn run() -> Result<(), Error> {
     };
 
     // Resolve escrow private key (once, before the reconnect loop).
+    client::grpc::set_serve_underpaid(opt.serve_underpaid);
     let pool_mode = client::stratum::is_stratum_url(&opt.keryxd_address);
     if !pool_mode {
         if let Some(address) = opt.mining_address.clone().filter(|a| !a.is_empty()) {
