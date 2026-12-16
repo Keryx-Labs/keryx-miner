@@ -648,8 +648,9 @@ pub fn pom_model_for_tier(daa: u64, tier: Tier) -> Option<&'static ModelSpec> {
 ///
 /// `chain_daa` is the network's virtual DAA score. An era spans `[gate, next_gate)`, and nothing
 /// below the tip can still be mined, so an era the chain has already left needs no model. `None`
-/// (height unknown) keeps every scheduled era.
+/// (height unknown) falls back to [`chain_daa_floor`].
 pub fn pom_models_all_eras(tier: Tier, chain_daa: Option<u64>) -> Vec<&'static ModelSpec> {
+    let chain_daa = Some(chain_daa.unwrap_or_else(chain_daa_floor));
     let mut gates = vec![crate::pom::pom_v3_activation_daa(), staging_daa()];
     for gate in [crate::pom::private_inference_activation_daa(), crate::pom::h18_activation_daa(), crate::pom::h19_activation_daa()] {
         if gate != u64::MAX {
@@ -664,6 +665,11 @@ pub fn pom_models_all_eras(tier: Tier, chain_daa: Option<u64>) -> Vec<&'static M
         }
     }
     out
+}
+
+/// Lowest DAA the chain had reached when this build shipped: the last mainnet gate behind it.
+fn chain_daa_floor() -> u64 {
+    if crate::pom::is_testnet() { 0 } else { crate::pom::H18_ACTIVATION_DAA }
 }
 
 /// The era gates whose models can still be mined, sorted. An era spans `[gate, next_gate)`, so it

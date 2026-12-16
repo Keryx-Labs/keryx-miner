@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 
 use clap::{App, FromArgMatches, IntoApp};
 use keryx_miner::PluginManager;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -790,6 +790,76 @@ fn parse_public_info(body: &str) -> Option<u64> {
     v.get("last_daa_score")?.as_u64().filter(|daa| *daa > 0)
 }
 
+/// Seconds between two holder-reward reads.
+const HOLDER_REWARD_POLL_SECS: u64 = 900;
+
+/// Public API base of the network this miner runs on.
+fn public_api_base() -> &'static str {
+    if keryx_miner::pom::is_testnet() { "https://testnet.keryx-labs.com/api/v1" } else { "https://keryx-labs.com/api/v1" }
+}
+
+/// The holder-reward standing of an `/addresses/{addr}/holder-reward` body, as one log line.
+fn holder_reward_line(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if !v.get("is_miner")?.as_bool()? {
+        return Some("Holder reward: no block in the window yet".to_string());
+    }
+    let pct = v.get("bracket_bps")?.as_u64()? as f64 / 100.0;
+    let ratio = v.get("ratio").and_then(|r| r.as_f64()).unwrap_or(0.0);
+    let mut line = format!("Holder reward: {pct:.0}% of the miner cut (balance / production ratio {ratio:.3})");
+    if v.get("ratio_probation").and_then(|p| p.as_bool()).unwrap_or(false) {
+        line.push_str(", on probation");
+    }
+    if let Some(next) = v.get("next_bracket").filter(|n| !n.is_null()) {
+        let next_pct = next.get("bps")?.as_u64()? as f64 / 100.0;
+        let need = next.get("need_sompi")?.as_u64()? as f64 / 1e8;
+        line.push_str(&format!("; hold {need:.2} KRX more for {next_pct:.0}%"));
+    }
+    Some(line)
+}
+
+/// Logs the holder-reward standing of `address` when it changes, for the life of the process.
+fn spawn_holder_reward_watch(address: String) {
+    let spawned = std::thread::Builder::new().name("holder-reward".into()).spawn(move || {
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
+        let url = format!("{}/addresses/{}/holder-reward", public_api_base(), address);
+        let mut last = String::new();
+        loop {
+            match agent.get(&url).call().ok().and_then(|r| r.into_string().ok()).and_then(|b| holder_reward_line(&b)) {
+                Some(line) if line != last => {
+                    info!("{line}");
+                    last = line;
+                }
+                Some(_) => {}
+                None => debug!("Holder reward: public API unavailable"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(HOLDER_REWARD_POLL_SECS));
+        }
+    });
+    if let Err(e) = spawned {
+        warn!("Holder reward: watch not started ({e})");
+    }
+}
+
+#[cfg(test)]
+mod holder_reward_tests {
+    use super::holder_reward_line;
+
+    #[test]
+    fn reads_bracket_and_next_step() {
+        let body = r#"{"is_miner":true,"ratio":0.1234,"bracket_bps":3000,"ratio_probation":false,
+            "next_bracket":{"bps":4000,"target_balance_sompi":500000000000,"need_sompi":12345000000}}"#;
+        assert_eq!(
+            holder_reward_line(body).unwrap(),
+            "Holder reward: 30% of the miner cut (balance / production ratio 0.123); hold 123.45 KRX more for 40%"
+        );
+        let top = r#"{"is_miner":true,"ratio":9.0,"bracket_bps":10000,"next_bracket":null}"#;
+        assert_eq!(holder_reward_line(top).unwrap(), "Holder reward: 100% of the miner cut (balance / production ratio 9.000)");
+        assert_eq!(holder_reward_line(r#"{"is_miner":false}"#).unwrap(), "Holder reward: no block in the window yet");
+        assert!(holder_reward_line("not json").is_none());
+    }
+}
+
 #[cfg(test)]
 mod public_api_tests {
     use super::parse_public_info;
@@ -938,9 +1008,24 @@ fn main() -> Result<(), Error> {
     // message survive on screen.
     let outcome = rt.block_on(run());
     if let Err(e) = &outcome {
-        report_fatal(&e.to_string());
+        report_fatal(&error_chain(e.as_ref()));
     }
     outcome
+}
+
+/// `e` followed by each of its causes.
+fn error_chain(e: &(dyn StdError + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cause = c.source();
+    }
+    out
 }
 
 async fn run() -> Result<(), Error> {
@@ -1150,7 +1235,7 @@ async fn run() -> Result<(), Error> {
                 Some(daa)
             }
             _ => {
-                warn!("Could not read the node's DAA — assuming pre-H6 and prefetching every scheduled era.");
+                warn!("Could not read the node's DAA — prefetching the models of every era not yet behind this release.");
                 None
             }
         }
@@ -1166,7 +1251,7 @@ async fn run() -> Result<(), Error> {
                 Some(daa.saturating_sub(PUBLIC_API_DAA_MARGIN))
             }
             _ => {
-                warn!("Could not read the chain DAA from the public API — prefetching every scheduled era.");
+                warn!("Could not read the chain DAA from the public API — prefetching the models of every era not yet behind this release.");
                 None
             }
         }
@@ -1176,6 +1261,11 @@ async fn run() -> Result<(), Error> {
 
     // Resolve escrow private key (once, before the reconnect loop).
     let pool_mode = client::stratum::is_stratum_url(&opt.keryxd_address);
+    if !pool_mode {
+        if let Some(address) = opt.mining_address.clone().filter(|a| !a.is_empty()) {
+            spawn_holder_reward_watch(address);
+        }
+    }
     if opt.keryxd_address.starts_with("stratum+tcp://") {
         warn!("Pool connection is not encrypted; use stratum+ssl:// if the pool offers it.");
     }
