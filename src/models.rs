@@ -479,7 +479,7 @@ pub const H19_LINEUP: &[&ModelSpec] =
 pub const H19_TIER_COUNT: usize = 9;
 
 /// Context floor of each H19 tier, in tokens. MUST equal the node's `CONTEXT_FLOORS_H19`.
-pub const CONTEXT_FLOORS_H19: &[u32] = &[131_072, 131_072, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144, 262_144];
+pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536, 65_536, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144, 262_144];
 
 /// Context floor and cap `spec` is loaded with: the H19 floor of its tier once that gate is
 /// scheduled, since a resident model keeps its context across the crossing.
