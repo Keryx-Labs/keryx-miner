@@ -1188,6 +1188,7 @@ fn prefetch_opening(
     }
     let rec = &trace.record;
     let mut caps: Vec<(u32, u32, usize)> = Vec::new();
+    let mut anchors: Vec<(u32, u32, usize)> = Vec::new();
     let mut plans: Vec<crate::trace_seq::SpanPlan> = Vec::new();
     if let Some(d) = crate::trace::draw_chain(m, pctx, rec, seed) {
         caps.extend(d.captures(m.n_products as u64).into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
@@ -1196,6 +1197,7 @@ fn prefetch_opening(
         if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed).filter(|d| d.dsa.is_none()) {
             caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
             plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
+            anchors.extend(d.leaf_captures().unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
         }
         if m.chain.is_some_and(|c| c.n_recur > 0) {
             if let Some(d) = crate::trace_seq::draw_recur(m, rec, seed) {
@@ -1210,12 +1212,21 @@ fn prefetch_opening(
     }
     caps.sort_unstable();
     caps.dedup_by_key(|c| (c.0, c.1));
+    if !anchors.is_empty() {
+        let mut with = caps.clone();
+        with.extend(anchors);
+        with.sort_unstable();
+        with.dedup_by_key(|c| (c.0, c.1));
+        if replay_chunks(&with).len() <= replay_chunks(&caps).len().max(1) {
+            caps = with;
+        }
+    }
     let (groups, at) = crate::trace_seq::merge_spans(&plans);
     let max_chunks = crate::trace_seq::max_chunks(&plans);
     let started = Instant::now();
     let mut got = Prefetch { caps: Default::default(), spans: Vec::new() };
     let mut passes = 0;
-    let chunks: Vec<&[(u32, u32, usize)]> = if caps.is_empty() { vec![&[]] } else { caps.chunks(crate::llama_engine::REPLAY_MAX_CAPTURES).collect() };
+    let chunks: Vec<&[(u32, u32, usize)]> = if caps.is_empty() { vec![&[]] } else { replay_chunks(&caps) };
     for (i, chunk) in chunks.iter().enumerate() {
         let spans_now: &[(u32, u64, u64)] = if i == 0 { &groups } else { &[] };
         if chunk.is_empty() && spans_now.is_empty() {
@@ -1249,6 +1260,27 @@ fn prefetch_opening(
     );
     PREFETCH.with(|p| *p.borrow_mut() = Some(got));
     guard
+}
+
+/// `caps` cut into single-pass replays, each within the capture count and slot bytes one arms.
+fn replay_chunks(caps: &[(u32, u32, usize)]) -> Vec<&[(u32, u32, usize)]> {
+    use crate::llama_engine::{REPLAY_ALL_ARM_BYTES, REPLAY_ALL_MAX_CAPTURES};
+    let mut out = Vec::new();
+    let (mut start, mut slot) = (0usize, 4usize);
+    for (i, c) in caps.iter().enumerate() {
+        let s = slot.max(c.2.div_ceil(4) * 4);
+        if i > start && (i - start >= REPLAY_ALL_MAX_CAPTURES || s * (i - start + 1) > REPLAY_ALL_ARM_BYTES) {
+            out.push(&caps[start..i]);
+            start = i;
+            slot = c.2.div_ceil(4) * 4;
+        } else {
+            slot = s;
+        }
+    }
+    if start < caps.len() {
+        out.push(&caps[start..]);
+    }
+    out
 }
 
 fn replay_captures(gguf: &str, dev_id: u32, m: &crate::trace::TierManifest, trace: &crate::trace::ResponseTrace, wanted: &[(u32, u32)]) -> Result<crate::trace::Captures, String> {
@@ -1410,6 +1442,10 @@ fn open_attention_with(
     verify(&op).map_err(|e| format!("attention phase {e:?} at layer {}, position {}, path {path:?}", d.layer, d.t))?;
     if path.is_empty() && d.dsa.is_none() && !d.leaf(path) {
         let spans = plans.iter().zip(spans).map(|(p, c)| (*p, c.bytes, c.cvs)).collect();
+        let mut caps = caps;
+        if let Some(anchors) = d.leaf_captures().and_then(|w| prefetched_caps(&w)).filter(|a| crate::trace::captures_match(rec, a)) {
+            caps.extend(anchors);
+        }
         attn_replay_put(key, AttnReplay { caps, spans });
     }
     let body = op.encode();

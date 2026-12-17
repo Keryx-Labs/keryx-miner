@@ -274,6 +274,21 @@ impl AttnDraw {
         Some(out)
     }
 
+    /// The captures of every leaf phase, when the children of the root are the leaves.
+    pub fn leaf_captures(&self) -> Option<Vec<(u32, u32)>> {
+        if self.dsa.is_some() || self.tree.depth() != 1 {
+            return None;
+        }
+        let n = self.children(&[])?.len() as u64;
+        let mut out = Vec::new();
+        for i in 0..n {
+            out.extend(self.captures(&[i])?);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
     /// The cache spans of the positions of the node of `path`: keys, then values (none for a
     /// latent cache).
     pub fn spans(&self, m: &TierManifest, n_pos: u64, path: &[u64]) -> Option<Vec<SpanPlan>> {

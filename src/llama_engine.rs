@@ -1189,7 +1189,10 @@ pub fn replay_all(
     spans: &[(u32, u64, u64)],
     max_chunks: u32,
 ) -> Result<(Vec<Vec<u8>>, Vec<SeqCapture>), String> {
-    if caps.len() > REPLAY_MAX_CAPTURES || (!caps.is_empty() && (slot_bytes == 0 || slot_bytes > CAPTURE_CAP || !slot_bytes.is_multiple_of(4))) {
+    if caps.len() > REPLAY_ALL_MAX_CAPTURES
+        || caps.len() * slot_bytes > REPLAY_ALL_ARM_BYTES
+        || (!caps.is_empty() && (slot_bytes == 0 || slot_bytes > CAPTURE_CAP || !slot_bytes.is_multiple_of(4)))
+    {
         return Err("invalid replay request".to_string());
     }
     let slot = slot(gpu);
@@ -1325,6 +1328,12 @@ pub fn trace_tokens(gguf: &str, gpu: usize, tokens: &[i32]) -> Result<TracedToke
 
 /// Most captures one replay takes.
 pub const REPLAY_MAX_CAPTURES: usize = 32;
+
+/// Most captures one single-pass replay takes.
+pub const REPLAY_ALL_MAX_CAPTURES: usize = 128;
+
+/// Most capture slot bytes one single-pass replay arms.
+pub const REPLAY_ALL_ARM_BYTES: usize = REPLAY_MAX_CAPTURES * CAPTURE_CAP;
 
 /// Replays a traced response up to the last requested position and returns the bytes of each
 /// `(position, leaf)` capture, in order. `slot_bytes` bounds every captured leaf.
