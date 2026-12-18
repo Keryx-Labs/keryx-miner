@@ -1,0 +1,11 @@
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -1254,5 +1254,8 @@
+         cur = build_lora_mm(model.output, cur);
+         cb(cur, "result_output", -1);
+         res->t_logits = cur;
++    } else {
++        // a batch without outputs still computes its last layer
++        ggml_build_forward_expand(gf, inpL);
+     }
+ }
