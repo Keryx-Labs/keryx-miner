@@ -310,6 +310,24 @@ impl AttnDraw {
         Some(out)
     }
 
+    /// Spans covering the first phase whatever a sparse layer keeps: every cache row up to the
+    /// drawn position, and the head's mass.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let layout = chain::seq_layout(&m.chain?);
+        let a = &self.links;
+        let bb = (a.head_dim / 32 * 34) as u64;
+        let kv = if a.mla_rank > 0 { 0 } else { self.head };
+        let (hi, total) = ((self.t + 1) * bb, n_pos * bb);
+        let mut out = vec![SpanPlan::new(layout.kcache(self.slot, kv)?, total, 0, hi)?];
+        if a.mla_rank == 0 {
+            out.push(SpanPlan::new(layout.vcache(self.slot, kv)?, total, 0, hi)?);
+        }
+        let (g, qi) = if a.mla_rank > 0 { (a.n_head as u64, self.qh) } else { let g = (a.n_head / a.n_head_kv) as u64; (g, self.qh - kv * g) };
+        let at = (self.t * g + qi) * 4;
+        out.push(SpanPlan::new(layout.lse(self.slot, kv)?, n_pos * g * 4, at, at + 4)?);
+        Some(out)
+    }
+
     /// Dequantized keys and values of the node of `path`, from the cache spans of `op`.
     pub fn rows(&self, op: &AttnOpening, path: &[u64]) -> Option<(Rows, Rows)> {
         let hd = self.links.head_dim as usize;

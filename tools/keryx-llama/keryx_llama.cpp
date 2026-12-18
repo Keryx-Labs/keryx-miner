@@ -1259,7 +1259,13 @@ KERYX_EXPORT int keryx_llama_replay_all(KeryxLlama* h, const int32_t* tokens, in
     int rc = keryx_replay_begin(h, n_tokens);
     if (rc != 0) return rc;
     if (n_caps > 0 && ggml_cuda_q8c_arm_captures(h->gpu, pos, leaf, n_caps, slot_bytes) != 0) return -5;
-    rc = keryx_replay_to(h, tokens, n_prompt, (uint32_t)n_tokens - 1);
+    // spans hash whole streams: only a capture-only replay stops at its last position
+    uint32_t last = (uint32_t)n_tokens - 1;
+    if (n_spans == 0) {
+        last = 0;
+        for (uint32_t k = 0; k < n_caps; k++) last = std::max(last, pos[k]);
+    }
+    rc = keryx_replay_to(h, tokens, n_prompt, last);
     if (rc != 0) return rc;
     if (n_caps > 0) {
         rc = ggml_cuda_q8c_read_captures(h->gpu, out, out_cap, lens, n_caps);

@@ -1198,6 +1198,8 @@ fn prefetch_opening(
         if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed) {
             if let Some((_, leaf)) = d.dsa {
                 caps.push((d.t as u32, leaf, leaf_cap(m, leaf)));
+                caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+                plans.extend(d.cover(m, rec.n_pos as u64).unwrap_or_default());
             } else {
                 caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
                 plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
@@ -1286,6 +1288,7 @@ fn prefetch_opening(
     }
     let (caps2, plans2) = drawn_from_replay(m, trace, seed, &got.caps);
     let caps2: Vec<(u32, u32, usize)> = caps2.into_iter().filter(|c| !got.caps.contains_key(&(c.0, c.1))).collect();
+    let plans2: Vec<crate::trace_seq::SpanPlan> = plans2.into_iter().filter(|p| spans_from(&got.spans, std::slice::from_ref(p)).is_none()).collect();
     if !caps2.is_empty() || !plans2.is_empty() {
         let (groups, at) = crate::trace_seq::merge_spans(&plans2);
         let max_chunks = crate::trace_seq::max_chunks(&plans2);
