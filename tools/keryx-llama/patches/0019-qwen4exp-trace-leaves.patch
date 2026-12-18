@@ -269,7 +269,7 @@ index f4bd9070251b95d78e98b787a738467ffe97cb1d..6c2f083d11319d2a2b73fc43595a152e
      qs_lse_gather<<<(n + 255)/256, 256, 0, stream>>>(s.lse, s.lse_heads, s.lse_tokens, g, (float *) s.scratch);
      const uint32_t len = s.lse_tokens*g*sizeof(float);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..306dea9459b0860ea8b61f15a9ad1e433d21dafd 100644
+index 1c21d30..6a197b9 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -518,6 +518,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -297,3 +297,12 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..306dea9459b0860ea8b61f15a9ad1e43
  
      // flash attention requires an f16 mask
      const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+@@ -1634,7 +1636,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+         ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+         ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+         ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+-        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
++        ggml_tensor * y = ggml_mul_mat(ctx0, w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32), x);
+         y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+         conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+     }
