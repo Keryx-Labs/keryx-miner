@@ -404,8 +404,8 @@ pub const GEMMA_4_26B_A4B_SMALL: ModelSpec = ModelSpec {
     weight_cids: &["QmVg8kEhGKwVGjxg6K8if9BvPpR2DDrTXazx4gR7ATgBny"],
     dir_name: "Gemma-4-26B-A4B-IQ3_M",
     min_vram_mb: 16_000,
-    ctx_floor: 131_072,
-    ctx_cap: 131_072,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
 };
 
 /// H19 tier-4 model — Inkling-2-Mini Uncensored Q6_K (AtomicChat GGUF), loop controllers as Q8_0.
@@ -423,8 +423,8 @@ pub const INKLING_2_MINI_Q6: ModelSpec = ModelSpec {
     weight_cids: &["QmPJ3PqPM5MkjoPnCQMPRGT75Pv3neo22c4hBZeE5wdsS1"],
     dir_name: "Inkling-2-Mini-Q6_K",
     min_vram_mb: 32_000,
-    ctx_floor: 131_072,
-    ctx_cap: 131_072,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
 };
 
 /// H19 tier-3 model — Cerno-27B v1.1 Q4_K_M (decision model).
@@ -442,8 +442,8 @@ pub const CERNO_27B: ModelSpec = ModelSpec {
     weight_cids: &["QmerNcQUgMJEGS7V9w3MAr7GpmWkK7eaA6D8JX3XbXWcEd"],
     dir_name: "Cerno-27B",
     min_vram_mb: 24_000,
-    ctx_floor: 131_072,
-    ctx_cap: 131_072,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
 };
 
 /// H19 tier-5 model — Qwen4-35B-A3B Uncensored Q8_0 (AtomicChat GGUF), indexer projections as
@@ -461,8 +461,8 @@ pub const QWEN4_35B_A3B: ModelSpec = ModelSpec {
     weight_cids: &["QmQouMuTSeHadVX4we1fqYJ4S3h1n7b6NJVkUzfAhWnRMn"],
     dir_name: "Qwen4-35B-A3B",
     min_vram_mb: 42_000,
-    ctx_floor: 262_144,
-    ctx_cap: 262_144,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
 };
 
 /// CID of the n-gram table of `QWEN4_35B_A3B` (Q8_0 GGUF, read from host memory).
@@ -479,7 +479,7 @@ pub const H19_LINEUP: &[&ModelSpec] =
 pub const H19_TIER_COUNT: usize = 9;
 
 /// Context floor of each H19 tier, in tokens. MUST equal the node's `CONTEXT_FLOORS_H19`.
-pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536, 65_536, 131_072, 131_072, 131_072, 262_144, 262_144, 262_144, 262_144];
+pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536; H19_TIER_COUNT];
 
 /// Context floor and cap `spec` is loaded with: the H19 floor of its tier once that gate is
 /// scheduled, since a resident model keeps its context across the crossing.
