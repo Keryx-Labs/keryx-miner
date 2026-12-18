@@ -1169,8 +1169,9 @@ fn spans_from(kept: &[(crate::trace_seq::SpanPlan, Vec<u8>, Vec<[u8; 32]>)], pla
 }
 
 /// Replays at once the captures and spans the pieces of an opening will ask for: the chain points,
-/// the attention root, the recurrent point and the decision rows. Pieces whose draws depend on
-/// a replay keep their own. Nothing is prefetched when the engine cannot or the replay fails.
+/// the attention root, the recurrent, selection and n-gram points and the decision rows, then in
+/// a second pass those drawn from what the first one read. Nothing is prefetched when the engine
+/// cannot or the replay fails.
 #[allow(clippy::too_many_arguments)]
 fn prefetch_opening(
     gguf: &str,
@@ -1194,16 +1195,30 @@ fn prefetch_opening(
         caps.extend(d.captures(m.n_products as u64).into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
     }
     if trace.seq.is_some() && crate::trace_dsv41::draw_comp_attn(m, rec, seed).is_none() {
-        if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed).filter(|d| d.dsa.is_none()) {
-            caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
-            plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
-            anchors.extend(d.leaf_captures().unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+        if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed) {
+            if let Some((_, leaf)) = d.dsa {
+                caps.push((d.t as u32, leaf, leaf_cap(m, leaf)));
+            } else {
+                caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+                plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
+                anchors.extend(d.leaf_captures().unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+            }
         }
         if m.chain.is_some_and(|c| c.n_recur > 0) {
             if let Some(d) = crate::trace_seq::draw_recur(m, rec, seed) {
                 caps.extend(d.captures().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
                 plans.extend(d.spans(m, rec.n_pos as u64).unwrap_or_default());
             }
+        }
+    }
+    if trace.seq.is_some() && m.chain.is_some_and(|c| c.n_sel > 0 && c.n_comp == 0) {
+        if let Some(d) = crate::trace_seq::draw_sel(m, rec, seed) {
+            caps.extend(d.head_captures().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+        }
+    }
+    if let (true, Some(ctx)) = (trace.seq.is_some(), m.chain.filter(|c| c.n_engram > 0)) {
+        if let Some(d) = crate::trace_dsv41::draw_engram(m, rec, seed) {
+            caps.extend(d.captures(m.n_products as u64, &ctx).into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
         }
     }
     if let Some(dctx) = decision {
@@ -1252,6 +1267,29 @@ fn prefetch_opening(
             got.spans.extend(plans.iter().zip(split).map(|(p, c)| (*p, c.bytes, c.cvs)));
         }
     }
+    let (caps2, plans2) = drawn_from_replay(m, trace, seed, &got.caps);
+    let caps2: Vec<(u32, u32, usize)> = caps2.into_iter().filter(|c| !got.caps.contains_key(&(c.0, c.1))).collect();
+    if !caps2.is_empty() || !plans2.is_empty() {
+        let (groups, at) = crate::trace_seq::merge_spans(&plans2);
+        let max_chunks = crate::trace_seq::max_chunks(&plans2);
+        let chunks: Vec<&[(u32, u32, usize)]> = if caps2.is_empty() { vec![&[]] } else { replay_chunks(&caps2) };
+        for (i, chunk) in chunks.iter().enumerate() {
+            let spans_now: &[(u32, u64, u64)] = if i == 0 { &groups } else { &[] };
+            let slot = chunk.iter().map(|c| c.2).max().unwrap_or(0).div_ceil(4) * 4;
+            let wanted: Vec<(u32, u32)> = chunk.iter().map(|c| (c.0, c.1)).collect();
+            let Ok((leaves, seq)) = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &wanted, slot.max(4), spans_now, max_chunks) else {
+                break;
+            };
+            passes += 1;
+            got.caps.extend(chunk.iter().zip(leaves).map(|(c, b)| ((c.0, c.1), b[..b.len().min(c.2)].to_vec())));
+            if !spans_now.is_empty() {
+                let Some(split) = crate::trace_seq::split_captures(&plans2, &groups, &at, seq) else {
+                    break;
+                };
+                got.spans.extend(plans2.iter().zip(split).map(|(p, c)| (*p, c.bytes, c.cvs)));
+            }
+        }
+    }
     log::info!(
         "Trace: opening replayed in {passes} pass(es) for {} capture(s) and {} span(s) in {:.0} s",
         got.caps.len(),
@@ -1260,6 +1298,42 @@ fn prefetch_opening(
     );
     PREFETCH.with(|p| *p.borrow_mut() = Some(got));
     guard
+}
+
+/// Captures and spans drawn from what a first replay read: the attention root over the selected
+/// cells and the selection members.
+fn drawn_from_replay(
+    m: &crate::trace::TierManifest,
+    trace: &crate::trace::ResponseTrace,
+    seed: &[u8; 32],
+    read: &crate::trace::Captures,
+) -> (Vec<(u32, u32, usize)>, Vec<crate::trace_seq::SpanPlan>) {
+    use crate::trace::leaf_cap;
+    let rec = &trace.record;
+    let (mut caps, mut plans) = (Vec::new(), Vec::new());
+    if trace.seq.is_none() {
+        return (caps, plans);
+    }
+    if crate::trace_dsv41::draw_comp_attn(m, rec, seed).is_none() {
+        if let Some(mut d) = crate::trace_seq::draw_attn(m, rec, seed) {
+            if let Some((dsa, leaf)) = d.dsa {
+                if let Some(keep) = read.get(&(d.t as u32, leaf)).and_then(|b| keryx_verifiable_inference::chain::dsa_attended(&dsa, d.t, b)) {
+                    d.keep = Some(keep);
+                    caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+                    plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
+                }
+            }
+        }
+    }
+    if m.chain.is_some_and(|c| c.n_sel > 0 && c.n_comp == 0) {
+        if let Some(d) = crate::trace_seq::draw_sel(m, rec, seed) {
+            let members = d.t.and_then(|t| read.get(&(t as u32, d.sel_leaf))).and_then(|sel| d.member_captures(seed, sel));
+            caps.extend(members.unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+        }
+    }
+    caps.sort_unstable();
+    caps.dedup_by_key(|c| (c.0, c.1));
+    (caps, plans)
 }
 
 /// `caps` cut into single-pass replays, each within the capture count and slot bytes one arms.
@@ -1391,15 +1465,18 @@ fn open_attention_with(
         return open_comp_attention(gguf, dev_id, m, trace, seed, response_txid, index, path, prev);
     }
     let mut d = draw_attn(m, rec, seed).ok_or("no attention draw")?;
-    if let Some((dsa, leaf)) = d.dsa {
-        let sel = replay_captures(gguf, dev_id, m, trace, &[(d.t as u32, leaf)])?;
-        let bytes = sel.get(&(d.t as u32, leaf)).ok_or("no selection capture")?;
-        d.keep = Some(keryx_verifiable_inference::chain::dsa_attended(&dsa, d.t, bytes).ok_or("selection out of shape")?);
-    }
     let key = (response_txid, *seed);
+    let kept = (reuse && !path.is_empty()).then(|| attn_replay_get(&key)).flatten();
+    if let Some((dsa, leaf)) = d.dsa {
+        let w = (d.t as u32, leaf);
+        let bytes = match kept.as_deref().and_then(|r| r.caps.get(&w).cloned()) {
+            Some(b) => b,
+            None => replay_captures(gguf, dev_id, m, trace, &[w])?.remove(&w).ok_or("no selection capture")?,
+        };
+        d.keep = Some(keryx_verifiable_inference::chain::dsa_attended(&dsa, d.t, &bytes).ok_or("selection out of shape")?);
+    }
     let wanted = d.captures(path).ok_or("no attention captures")?;
     let plans = d.spans(m, rec.n_pos as u64, path).ok_or("no attention spans")?;
-    let kept = (reuse && !path.is_empty() && d.dsa.is_none()).then(|| attn_replay_get(&key)).flatten();
     let from_kept = kept.as_deref().and_then(|r| spans_from(&r.spans, &plans).map(|spans| (r, spans)));
     let (caps, spans) = match from_kept {
         Some((r, spans)) => {
@@ -1440,7 +1517,7 @@ fn open_attention_with(
         d.phase_fields(&full, path, partials)
     };
     verify(&op).map_err(|e| format!("attention phase {e:?} at layer {}, position {}, path {path:?}", d.layer, d.t))?;
-    if path.is_empty() && d.dsa.is_none() && !d.leaf(path) {
+    if path.is_empty() && !d.leaf(path) {
         let spans = plans.iter().zip(spans).map(|(p, c)| (*p, c.bytes, c.cvs)).collect();
         let mut caps = caps;
         if let Some(anchors) = d.leaf_captures().and_then(|w| prefetched_caps(&w)).filter(|a| crate::trace::captures_match(rec, a)) {
