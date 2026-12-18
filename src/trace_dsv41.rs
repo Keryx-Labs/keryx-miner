@@ -177,6 +177,18 @@ impl CompSelDraw {
     }
 }
 
+impl CompSelDraw {
+    /// One span over every compressed row the selection at the drawn position can keep.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let Some(t) = self.t else { return Some(Vec::new()) };
+        let c = &self.c;
+        let ratio = c.ratio as u64;
+        let rb = c.row_len as u64 / 32 * 34;
+        let leaf = chain::seq_layout(&m.chain?).comp(c.slot as u64)?;
+        Some(SpanPlan::new(leaf, n_pos / ratio * rb, 0, (t + 1) / ratio * rb).into_iter().collect())
+    }
+}
+
 /// The two-level selection opening of `d` from its captures and spans.
 #[allow(clippy::too_many_arguments)]
 pub fn comp_sel_opening(
@@ -574,6 +586,69 @@ impl CompAttnDraw {
             let lo = (self.t * nh + self.qh) * 4;
             out.push(SpanPlan::new(layout.lse(a.slot as u64, 0)?, n_pos * nh * 4, lo, lo + 4)?);
         }
+        Some(out)
+    }
+
+    /// This draw with a selection of the shape the drawn position has, for what depends on the
+    /// tree alone.
+    pub fn shaped(&self) -> Self {
+        let mut d = self.clone();
+        if d.ids.is_none() && d.c.ratio > 0 {
+            let n_vis = (d.t + 1) / d.c.ratio as u64;
+            d.ids = Some(vec![0; (n_vis as usize).min(d.c.n_top as usize)]);
+        }
+        d
+    }
+
+    /// The anchor captures of every leaf phase, none past `max`.
+    pub fn leaf_captures(&self, max: usize) -> Option<Vec<(u32, u32)>> {
+        let tree = self.tree()?;
+        let depth = tree.depth() as usize;
+        let mut out = Vec::new();
+        let mut stack: Vec<Vec<u64>> = vec![Vec::new()];
+        while let Some(path) = stack.pop() {
+            let (v0, _) = tree.node(&path)?;
+            if v0 >= self.n_w {
+                continue;
+            }
+            if path.len() == depth {
+                if let Some(ps) = self.anchor(&path)? {
+                    out.push((ps as u32, 2 * self.a.k + 1));
+                    if out.len() > max {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            for i in 0..tree.children(&path)?.len() as u64 {
+                let mut p = path.clone();
+                p.push(i);
+                stack.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    /// Spans covering every phase whatever the selection keeps: the window rows, every
+    /// compressed row visible at the drawn position, and the head's mass.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let layout = chain::seq_layout(&m.chain?);
+        let (a, c) = (&self.a, &self.c);
+        let rb = (a.head_dim / 32 * 34) as u64;
+        let mut out = Vec::new();
+        if self.n_w > 0 {
+            out.push(SpanPlan::new(layout.kcache(a.slot as u64, 0)?, n_pos * rb, self.w0 * rb, (self.w0 + self.n_w) * rb)?);
+        }
+        if c.ratio > 0 {
+            let crb = c.row_len as u64 / 32 * 34;
+            let (ratio, total) = (c.ratio as u64, n_pos / c.ratio as u64 * crb);
+            out.extend(SpanPlan::new(layout.comp(c.slot as u64)?, total, 0, total.min((self.t + 1) / ratio * crb)));
+        }
+        let nh = a.n_head as u64;
+        let lo = (self.t * nh + self.qh) * 4;
+        out.push(SpanPlan::new(layout.lse(a.slot as u64, 0)?, n_pos * nh * 4, lo, lo + 4)?);
         Some(out)
     }
 

@@ -1221,6 +1221,23 @@ fn prefetch_opening(
             caps.extend(d.captures(m.n_products as u64, &ctx).into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
         }
     }
+    if trace.seq.is_some() && m.chain.is_some_and(|c| c.n_comp > 0) {
+        let n_pos = rec.n_pos as u64;
+        if let Some(d) = crate::trace_dsv41::draw_comp(m, rec, seed) {
+            caps.extend(d.captures().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+            plans.extend(d.spans(m).unwrap_or_default());
+        }
+        if let Some(d) = crate::trace_dsv41::draw_comp_sel(m, rec, seed) {
+            caps.extend(d.captures().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+            plans.extend(d.cover(m, n_pos).unwrap_or_default());
+        }
+        if let Some(d) = crate::trace_dsv41::draw_comp_attn(m, rec, seed) {
+            let d = d.shaped();
+            caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+            plans.extend(d.cover(m, n_pos).unwrap_or_default());
+            anchors.extend(d.leaf_captures(COMP_LEAF_ANCHORS).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+        }
+    }
     if let Some(dctx) = decision {
         let (leaf, width) = (2 * dctx.head_rank + 1, 4 * m.entry(dctx.head_rank as u64).m as usize);
         caps.extend(crate::trace::decision_positions(&trace.tokens, rec.n_prompt, dctx).into_iter().map(|t| (t, leaf, width)));
@@ -1578,18 +1595,55 @@ fn open_comp_attention(
     let rec = &trace.record;
     let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
     let mut d = draw_comp_attn(m, rec, seed).ok_or("no attention draw")?;
+    let key = (response_txid, *seed);
+    let kept = (!path.is_empty()).then(|| attn_replay_get(&key)).flatten();
     if let Some(l) = d.sel_leaf {
-        let sel = replay_captures(gguf, dev_id, m, trace, &[(d.t as u32, l)])?;
-        let bytes = sel.get(&(d.t as u32, l)).ok_or("no selection capture")?;
-        d = d.with_sel(bytes).ok_or("selection out of shape")?;
+        let w = (d.t as u32, l);
+        let bytes = match kept.as_deref().and_then(|r| r.caps.get(&w).cloned()) {
+            Some(b) => b,
+            None => replay_captures(gguf, dev_id, m, trace, &[w])?.remove(&w).ok_or("no selection capture")?,
+        };
+        d = d.with_sel(&bytes).ok_or("selection out of shape")?;
     }
-    let caps = replay_captures_all(gguf, dev_id, m, trace, &d.captures(path).ok_or("no attention captures")?)?;
+    let wanted = d.captures(path).ok_or("no attention captures")?;
     let plans = d.spans(m, rec.n_pos as u64, path).ok_or("no attention spans")?;
-    let spans = replay_spans(gguf, dev_id, trace, &plans)?;
+    let from_kept = kept.as_deref().and_then(|r| spans_from(&r.spans, &plans).map(|spans| (r, spans)));
+    let mut cover = None;
+    let (caps, spans) = match from_kept {
+        Some((r, spans)) => {
+            let missing: Vec<(u32, u32)> = wanted.iter().copied().filter(|w| !r.caps.contains_key(w)).collect();
+            let mut caps: crate::trace::Captures = wanted.iter().filter_map(|w| r.caps.get(w).map(|b| (*w, b.clone()))).collect();
+            if !missing.is_empty() {
+                caps.extend(replay_captures(gguf, dev_id, m, trace, &missing)?);
+            }
+            log::info!("Trace: attention phase {path:?} from the kept replay ({} capture(s) replayed)", missing.len());
+            (caps, spans)
+        }
+        None => {
+            let caps = replay_captures_all(gguf, dev_id, m, trace, &wanted)?;
+            // the root reads spans wide enough for every later phase
+            let wide = (path.is_empty() && !d.leaf(path)).then(|| d.cover(m, rec.n_pos as u64)).flatten();
+            let wide = wide.and_then(|c| replay_spans(gguf, dev_id, trace, &c).ok().map(|s| c.into_iter().zip(s).map(|(p, c)| (p, c.bytes, c.cvs)).collect::<Vec<_>>()));
+            match wide.as_ref().and_then(|w| spans_from(w, &plans)) {
+                Some(spans) => {
+                    cover = wide;
+                    (caps, spans)
+                }
+                None => (caps, replay_spans(gguf, dev_id, trace, &plans)?),
+            }
+        }
+    };
     let full = comp_attn_opening(m, rec, seq, index, &d, &caps, &spans, response_txid, path, prev)?;
     let ctx = m.chain.ok_or("no stage-2 context")?;
     let parent_root = prev.and_then(|b| keryx_verifiable_inference::attn_blocks::partials_root(b, d.a.head_dim as usize));
     let op = comp_attn_step(&m.tier_ctx(index), &ctx, &crate::trace_seq::seq_response_ctx(rec, seq), seed, &d, &full, &caps, path, parent_root.as_ref())?;
+    if let Some(spans) = cover {
+        let mut caps = caps;
+        if let Some(anchors) = d.leaf_captures(COMP_LEAF_ANCHORS).and_then(|w| prefetched_caps(&w)).filter(|a| crate::trace::captures_match(rec, a)) {
+            caps.extend(anchors);
+        }
+        attn_replay_put(key, AttnReplay { caps, spans });
+    }
     let body = op.encode();
     if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
         return Err(format!("compressed attention opening of {} B over the cap", body.len()));
@@ -1599,6 +1653,9 @@ fn open_comp_attention(
 
 /// Bytes the seeded envelope adds to an opening body.
 const SEEDED_OVERHEAD: usize = 33;
+
+/// Leaf anchors of a compressed attention point captured with its opening, at most.
+const COMP_LEAF_ANCHORS: usize = 64;
 
 /// The recurrent opening of the draw of `seed`, checked as the node checks it.
 #[allow(clippy::too_many_arguments)]
