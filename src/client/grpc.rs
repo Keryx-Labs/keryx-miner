@@ -3337,27 +3337,51 @@ impl KeryxdHandler {
     /// finality and production suspensions, matched by payout-address identity.
     fn report_service_strikes(&mut self, resp: &crate::proto::GetServiceStrikesResponseMessage) {
         let Some(me) = self.service_identity.as_deref() else { return };
-        let strike = resp.strikes.iter().find(|s| s.miner.eq_ignore_ascii_case(me));
-        let suspension = resp.suspended.iter().find(|s| s.miner.eq_ignore_ascii_case(me));
+        // From First Contact a streak and a new suspension are recorded per tier, under their own key.
+        let per_tier = self.last_known_daa >= keryx_miner::pom::h19_activation_daa();
+        let keys: Vec<(u8, String)> = if per_tier {
+            (0..keryx_miner::models::H19_TIER_COUNT as u8).filter_map(|t| crate::escrow::strike_key_hex(me, t).map(|k| (t, k))).collect()
+        } else {
+            Vec::new()
+        };
+        let tier_of = |m: &str| keys.iter().find(|(_, k)| m.eq_ignore_ascii_case(k)).map(|(t, _)| *t);
+        let on = |t: Option<u8>| t.map(|t| format!(" on tier {t}")).unwrap_or_default();
+        let strikes: Vec<(Option<u8>, &crate::proto::ServiceStrikeMessage)> = resp
+            .strikes
+            .iter()
+            .filter_map(|s| match tier_of(&s.miner) {
+                Some(t) => Some((Some(t), s)),
+                None => (!per_tier && s.miner.eq_ignore_ascii_case(me)).then_some((None, s)),
+            })
+            .collect();
+        let suspensions: Vec<(Option<u8>, u64)> = resp
+            .suspended
+            .iter()
+            .filter_map(|s| match tier_of(&s.miner) {
+                Some(t) => Some((Some(t), s.until_daa_score)),
+                None => s.miner.eq_ignore_ascii_case(me).then_some((None, s.until_daa_score)),
+            })
+            .collect();
+        let suspension = suspensions.first();
         let burns: Vec<_> = resp.pending_burns.iter().filter(|b| b.miner.eq_ignore_ascii_case(me)).collect();
-        let status = if strike.is_none() && suspension.is_none() && burns.is_empty() {
+        let status = if strikes.is_empty() && suspensions.is_empty() && burns.is_empty() {
             "clear".to_string()
         } else {
             let mut parts = Vec::new();
-            if let Some(s) = strike {
-                parts.push(format!("strike {} (last at daa {})", s.consecutive_misses, s.last_strike_daa_score));
+            for (t, s) in &strikes {
+                parts.push(format!("strike {}{} (last at daa {})", s.consecutive_misses, on(*t), s.last_strike_daa_score));
             }
             if !burns.is_empty() {
                 let claims: u32 = burns.iter().map(|b| b.burned_claims).sum();
                 let sompi: u64 = burns.iter().map(|b| b.burned_sompi).sum();
                 parts.push(format!("{} escrow claims / {:.2} KRX burning at finality", claims, sompi as f64 / 100_000_000.0));
             }
-            if let Some(s) = suspension {
-                parts.push(format!("production suspended until daa {}", s.until_daa_score));
+            for (t, until) in &suspensions {
+                parts.push(format!("production suspended{} until daa {}", on(*t), until));
             }
             parts.join("; ")
         };
-        let active = strike.map(|s| s.consecutive_misses).unwrap_or(0);
+        let active = strikes.iter().map(|(_, s)| s.consecutive_misses).max().unwrap_or(0);
         // The node keeps the lifetime tally: it survives restarts and covers the time this miner
         // was down. Fall back to the locally observed misses only when talking to a node that
         // predates the field (it answers with an empty list).
@@ -3408,8 +3432,9 @@ impl KeryxdHandler {
         let total = resp
             .lifetime_strikes
             .iter()
-            .find(|t| t.miner.eq_ignore_ascii_case(me))
+            .filter(|t| t.miner.eq_ignore_ascii_case(me) || tier_of(&t.miner).is_some())
             .map(|t| t.strikes as usize)
+            .reduce(|a, b| a + b)
             .unwrap_or(self.misses_seen.len());
 
         if let Some(stats) = &self.stats {
@@ -3418,8 +3443,8 @@ impl KeryxdHandler {
             // appears in `suspended` once finality flushes it. Without it the bar reads "0 active"
             // while three penalties are already decided.
             let pending = burns.len();
-            let bar = if suspension.is_some() {
-                format!("SUSPENDED · {} total", total)
+            let bar = if let Some((t, _)) = suspension {
+                format!("SUSPENDED{} · {} total", on(*t), total)
             } else if pending > 0 {
                 format!(
                     "{} active · {} pending{} · {} total",

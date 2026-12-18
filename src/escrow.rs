@@ -1740,6 +1740,18 @@ pub fn service_identity_hex(payout_address: &str) -> Result<String, String> {
     Ok(hex::encode(finalize32(h)))
 }
 
+/// Key of the strike record of the identity `identity_hex` on `tier` — mirror of the node's
+/// `strike_key`: blake2b-256 keyed "TransactionHash" over `["strike", identity, tier]`.
+pub fn strike_key_hex(identity_hex: &str, tier: u8) -> Option<String> {
+    let mut identity = [0u8; 32];
+    hex::decode_to_slice(identity_hex, &mut identity).ok()?;
+    let mut h = Blake2bParams::new().hash_length(32).key(b"TransactionHash").to_state();
+    h.update(b"strike");
+    h.update(&identity);
+    h.update(&[tier]);
+    Some(hex::encode(finalize32(h)))
+}
+
 /// Verifies a delegation cert exactly the way the node does before accepting a block: schnorr
 /// over the domain-hashed escrow key, by the x-only key of the payout address.
 pub fn verify_escrow_cert(payout_address: &str, escrow_pubkey_hex: &str, cert_hex: &str) -> Result<(), String> {
@@ -1992,6 +2004,12 @@ mod tests {
 
 #[cfg(test)]
 mod persistence_tests {
+    #[test]
+    fn strike_key_matches_the_node() {
+        assert_eq!(super::strike_key_hex(&"01".repeat(32), 3).as_deref(), Some("1797eaf32ff9d286377bd555d415438beb94b93f114cb1251d160f1e07dbf71f"));
+        assert!(super::strike_key_hex("zz", 3).is_none());
+    }
+
     use super::*;
     use std::sync::{Arc, Barrier};
 
