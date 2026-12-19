@@ -27,16 +27,16 @@ pub const STAGE_1A: u8 = 1;
 pub const POINTS: u32 = draw::POINTS;
 
 /// Trace slots: the H14 tiers in tier order, then the traced H18 tiers, then the H19 models.
-pub(crate) const SLOTS: usize = 17;
+pub(crate) const SLOTS: usize = 18;
 
 /// Slot of each H18 tier; `None` = not traced. MUST follow the node's `TRACE_TIERS_H18`.
 const H18_SLOTS: [Option<u8>; crate::models::H18_TIER_COUNT] = [Some(6), Some(5), Some(8), Some(7), Some(9), Some(12), Some(10), Some(11)];
 
 /// Slot whose prefix context a slot uses.
-const CTX_SLOT: [usize; SLOTS] = [0, 1, 2, 3, 4, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const CTX_SLOT: [usize; SLOTS] = [0, 1, 2, 3, 4, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Slot of each model of `models::H19_MODELS`.
-const H19_SLOTS: [u8; 4] = [13, 14, CERNO_SLOT, QWEN4_SLOT];
+const H19_SLOTS: [u8; 5] = [13, 14, CERNO_SLOT, QWEN4_SLOT, DEEPSEEK_1214_SLOT];
 
 /// Trace slot of `model_id` serving `tier`; `None` = the tier is not traced.
 pub fn slot(model_id: &[u8; 32], tier: u8) -> Option<u8> {
@@ -68,6 +68,7 @@ const MANIFESTS: [Option<&[u8]>; SLOTS] = [
     Some(include_bytes!("../assets/trace-manifests/h19-tier4.bin")),
     Some(include_bytes!("../assets/trace-manifests/h19-tier3.bin")),
     Some(include_bytes!("../assets/trace-manifests/h19-tier5.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier8.bin")),
 ];
 
 /// Prefix contexts of the audited tiers, in tier order. MUST equal the node's `TRACE_PREFIXES`.
@@ -198,6 +199,7 @@ const CHAIN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/chain-h19-tier4.bin"),
     include_bytes!("../assets/trace-manifests/chain-h19-tier3.bin"),
     include_bytes!("../assets/trace-manifests/chain-h19-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier8.bin"),
 ];
 
 /// Serialized manifests under the attention rule (attention and recurrent descriptors), in tier
@@ -220,6 +222,7 @@ const ATTN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/attn-h19-tier4.bin"),
     include_bytes!("../assets/trace-manifests/attn-h19-tier3.bin"),
     include_bytes!("../assets/trace-manifests/attn-h19-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier8.bin"),
 ];
 
 /// Attention layers, recurrent layers and sequence heads of each manifest under the attention
@@ -242,6 +245,7 @@ const ATTN_SEQ: [(u32, u32, u32, u32, u32, u32); SLOTS] = [
     (48, 0, 8, 0, 0, 0),
     (16, 48, 48, 0, 0, 0),
     (10, 30, 32, 11, 0, 1),
+    (40, 0, 1, 9, 4, 2),
 ];
 
 /// Positions between recurrent state checkpoints when a manifest has no recurrent layer.
@@ -267,6 +271,7 @@ const CHAIN_CTX: [Option<(ChainCtx, u32, u32)>; SLOTS] = [
     Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
     Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
     Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 717, embd_entry: 555, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 555, 556)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
 ];
 
 /// Positions whose head output a decision opening reads: every marker, then the pointer.
@@ -512,6 +517,9 @@ pub const CERNO_SLOT: u8 = 15;
 /// Trace slot of the H19 tier 5.
 pub const QWEN4_SLOT: u8 = 16;
 
+/// Slot of the DeepSeek 1214 tier.
+pub const DEEPSEEK_1214_SLOT: u8 = 17;
+
 /// Output-head labels of the Cerno decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H19[3]`.
 pub const CERNO_CTX: keryx_verifiable_inference::decision::DecisionCtx = keryx_verifiable_inference::decision::DecisionCtx {
     head_rank: 496,
@@ -561,7 +569,7 @@ pub fn prefix_ctx(slot: u8) -> Option<&'static PrefixCtx> {
         CERNO_SLOT => return Some(&CERNO_27B_PREFIX),
         QWEN4_SLOT => return Some(&QWEN4_35B_A3B_PREFIX),
         10 => return Some(&GLM5_3_FLASH_PREFIX),
-        11 => return Some(&DEEPSEEK41_PREFIX),
+        11 | DEEPSEEK_1214_SLOT => return Some(&DEEPSEEK41_PREFIX),
         12 => return Some(&LING_3_2_AIR_PREFIX),
         _ => {}
     }
@@ -2545,6 +2553,22 @@ mod tests {
         assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
         assert_eq!(a.n_leaves(), 1224);
         let pre = prefix_ctx(11).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.table[0]), (5, 546, 191));
+    }
+
+    #[test]
+    fn h19_tier_8_matches_the_node() {
+        use crate::models::DEEPSEEK_V4_1_FLASH_1214;
+        assert_eq!(slot(&DEEPSEEK_V4_1_FLASH_1214.model_id, 8), Some(DEEPSEEK_1214_SLOT));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(DEEPSEEK_1214_SLOT).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("8b685990768b9c03859ca0925de7f4c9372102aaf3fb419e7e64540756c05e34", 548, 546));
+        let a = TierManifest::for_attn(DEEPSEEK_1214_SLOT).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("1e4aec549ed83fcc3a2016fd8e8a02bdcca8a043d37737cf05a2b4cabae74aa1", 962, 546));
+        let c = a.chain.unwrap();
+        assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
+        assert_eq!(a.n_leaves(), 1224);
+        let pre = prefix_ctx(DEEPSEEK_1214_SLOT).unwrap();
         assert_eq!((pre.offset, pre.embd_entry, pre.table[0]), (5, 546, 191));
     }
 

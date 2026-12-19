@@ -347,6 +347,29 @@ pub const DEEPSEEK_V4_1_FLASH: ModelSpec = ModelSpec {
     ctx_cap: 32_768,
 };
 
+/// H19 tier-8 model — DeepSeek-V4.1-Flash-1214 Uncensored IQ2_XXS (AtomicChat GSQ-RCO), mixes,
+/// compressor and indexer in Q8_0, routers in BF16; Engram tables in `companion`. `model_id` MUST
+/// equal the node's `DEEPSEEK_V4_1_FLASH_1214_MODEL_ID`.
+pub const DEEPSEEK_V4_1_FLASH_1214: ModelSpec = ModelSpec {
+    name: "deepseek-v4.1-flash-1214",
+    model_id: [
+        0xe8, 0x53, 0x04, 0xce, 0xd8, 0xa8, 0x6a, 0x04,
+        0x99, 0x89, 0x92, 0x2a, 0xd4, 0x9b, 0x0a, 0xd2,
+        0xdd, 0xd5, 0x52, 0x29, 0x16, 0x60, 0xaf, 0x67,
+        0x35, 0xc0, 0x2b, 0xe3, 0x73, 0x20, 0x1d, 0x67,
+    ],
+    format: ModelFormat::GgufDeepseek41,
+    tokenizer_cid: "",
+    weight_cids: &["QmdyYiaRf9zpNpFVAegYoMrbM5u9ADxDjJRveMNw1fsbo4"],
+    dir_name: "DeepSeek-V4.1-Flash-1214",
+    min_vram_mb: 135_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// CID of the Engram tables of `DEEPSEEK_V4_1_FLASH_1214` (IQ4_NL GGUF, read from host memory).
+pub const DEEPSEEK_V4_1_FLASH_1214_ENGRAM_CID: &str = "QmdcCuAYTKWMKUhE4JJQZoYnvS1Cw8714VJyuTLuyxWc9m";
+
 /// CID of the Engram tables of `DEEPSEEK_V4_1_FLASH` (IQ4_NL GGUF, read from host memory).
 pub const DEEPSEEK_V4_1_FLASH_ENGRAM_CID: &str = "QmXxL7hkDj98hi66pJz6h4u5wF8MrFeNdmT3XzXasi5GXd";
 
@@ -374,6 +397,17 @@ pub fn companion(spec: &ModelSpec) -> Option<Companion> {
             root: [
                 0x3b, 0xc5, 0x06, 0xf3, 0xa9, 0x28, 0xe2, 0x3d, 0x11, 0xe5, 0x0c, 0xfd, 0xeb, 0x25, 0x94, 0x20,
                 0xe1, 0x19, 0x1c, 0x18, 0x6e, 0x1b, 0xcd, 0x2c, 0x07, 0xd3, 0x50, 0xcc, 0x21, 0xa0, 0x79, 0x13,
+            ],
+            token_map_arch: Some("deepseek41"),
+        });
+    }
+    if spec.model_id == DEEPSEEK_V4_1_FLASH_1214.model_id {
+        return Some(Companion {
+            cid: DEEPSEEK_V4_1_FLASH_1214_ENGRAM_CID,
+            file: ENGRAM_FILE,
+            root: [
+                0xaf, 0x66, 0x45, 0x00, 0xbc, 0x9f, 0x23, 0xb0, 0xcb, 0x5b, 0x0f, 0x54, 0x5d, 0x72, 0x36, 0x1a,
+                0xfa, 0x88, 0xf8, 0x8a, 0x25, 0xb7, 0x44, 0x3b, 0x9a, 0xaa, 0x10, 0x6f, 0x2f, 0x0c, 0x9e, 0x0b,
             ],
             token_map_arch: Some("deepseek41"),
         });
@@ -469,11 +503,11 @@ pub const QWEN4_35B_A3B: ModelSpec = ModelSpec {
 pub const QWEN4_35B_A3B_TABLE_CID: &str = "Qmf98exw3NkuYSwwvy1ukQMvr2kWHMTdf22AFggq7DJPgh";
 
 /// H19 models new to the lineup or replacing an H18 one, with their tier.
-pub const H19_MODELS: &[(&ModelSpec, u8)] = &[(&GEMMA_4_26B_A4B_SMALL, 2), (&INKLING_2_MINI_Q6, 4), (&CERNO_27B, 3), (&QWEN4_35B_A3B, 5)];
+pub const H19_MODELS: &[(&ModelSpec, u8)] = &[(&GEMMA_4_26B_A4B_SMALL, 2), (&INKLING_2_MINI_Q6, 4), (&CERNO_27B, 3), (&QWEN4_35B_A3B, 5), (&DEEPSEEK_V4_1_FLASH_1214, 8)];
 
 /// H19 models by tier. Mirror of the node's `POM_TIERS_H19`.
 pub const H19_LINEUP: &[&ModelSpec] =
-    &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B_SMALL, &CERNO_27B, &INKLING_2_MINI_Q6, &QWEN4_35B_A3B, &LING_3_2_AIR, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH];
+    &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B_SMALL, &CERNO_27B, &INKLING_2_MINI_Q6, &QWEN4_35B_A3B, &LING_3_2_AIR, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH_1214];
 
 /// Number of tiers of the H19 lineup. MUST equal the node's `H19_TIER_COUNT`.
 pub const H19_TIER_COUNT: usize = 9;
@@ -717,6 +751,7 @@ pub const REGISTRY: &[&ModelSpec] = &[
     &INKLING_2_MINI_Q6,
     &CERNO_27B,
     &QWEN4_35B_A3B,
+    &DEEPSEEK_V4_1_FLASH_1214,
 ];
 
 pub fn find(name: &str) -> Option<&'static ModelSpec> {
@@ -760,7 +795,8 @@ mod tests {
             assert_eq!(m.ctx_floor, CONTEXT_FLOORS_H19[*t as usize], "{}", m.name);
         }
         assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, QWEN4_35B_A3B.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::VeryMax).unwrap().model_id, DEEPSEEK_V4_1_FLASH.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::VeryMax).unwrap().model_id, DEEPSEEK_V4_1_FLASH_1214.model_id);
+        assert_eq!(pom_tier_index(&DEEPSEEK_V4_1_FLASH.model_id, daa), None);
         assert_eq!(pom_tier_index(&GEMMA_4_26B_A4B.model_id, daa), None);
         assert_eq!(pom_tier_index(&QWEN3_8_27B_TURBO.model_id, daa), None);
         assert_eq!(crate::trace::service_work_daa(5, 1_000, 100, daa), 50 + 35);

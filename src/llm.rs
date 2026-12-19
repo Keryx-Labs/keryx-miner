@@ -392,7 +392,7 @@ fn format_prompt_by_name(name: &str, prompt: &str) -> String {
             SYSTEM_PROMPT_NEXT, prompt
         ),
         // DeepSeek V4.1 chat mode: the template emits BOS itself and closes thinking with `</think>`.
-        "deepseek-v4.1-flash" => format!(
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-1214" => format!(
             "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>{}<｜Assistant｜></think>",
             SYSTEM_PROMPT_NEXT, prompt
         ),
@@ -490,7 +490,7 @@ pub(crate) fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, S
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),
-        "deepseek-v4.1-flash" => (
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-1214" => (
             "<｜begin▁of▁sentence｜><｜System｜>Request id:".to_string(),
             format!("\n{}<｜User｜>{}<｜Assistant｜></think>", SYSTEM_PROMPT_NEXT, prompt),
         ),

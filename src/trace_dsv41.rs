@@ -1070,7 +1070,7 @@ mod tests {
     #[ignore]
     fn local_n_gram_tables_register_under_their_pinned_root() {
         let dir = std::path::PathBuf::from(std::env::var("KERYX_DSV41_DIR").unwrap());
-        let spec = crate::models::DEEPSEEK_V4_1_FLASH;
+        let spec = crate::models::DEEPSEEK_V4_1_FLASH_1214;
         let c = crate::models::companion(&spec).unwrap();
         let (body, table) = (dir.join("model.gguf"), dir.join(c.file));
         let root = register_engram(body.to_str().unwrap(), table.to_str().unwrap(), spec.model_id, c.token_map_arch).unwrap();
