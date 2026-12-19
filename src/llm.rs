@@ -2087,7 +2087,7 @@ fn decision_self_check(
     let plain = req.encode();
     let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
     let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention, read_cap: None };
-    let (answer, trace) = run_decision(gguf, dev_id, &decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
+    let (answer, trace) = run_decision(spec, gguf, dev_id, &decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
     let m = self_check_manifest(tier, attention).ok_or("no stage-2 manifest")?;
     let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
     let ctx = m.chain.ok_or("no stage-2 context")?;
@@ -2166,6 +2166,77 @@ pub fn decision_prompt_text(plain: &[u8]) -> String {
     hex::encode(plain)
 }
 
+/// A yes/no question over `text`, the reading of a prompt that is not a decision request.
+fn text_decision(text: &str) -> keryx_verifiable_inference::decision::DecisionRequest {
+    use keryx_verifiable_inference::decision::{DecisionOption, DecisionRequest, QuestionType};
+    let option = |key: &str| DecisionOption { key: key.into(), description: String::new() };
+    DecisionRequest { kind: QuestionType::Noul, state: engine_prompt(text).into_owned(), instructions: String::new(), options: vec![option("false"), option("true")] }
+}
+
+/// Positions a decision of `t` must and may commit under a context of `ctx` tokens.
+fn decision_bounds(t: &Traced, ctx: u32) -> (usize, usize) {
+    use keryx_verifiable_inference::shape::{min_prompt_positions, PROMPT_BYTES_PER_POSITION};
+    let cap = t.read_cap.unwrap_or(u32::MAX);
+    let min = min_prompt_positions(t.prompt_len.min(cap.saturating_mul(PROMPT_BYTES_PER_POSITION)));
+    let max = ctx.saturating_sub(CONTEXT_MARGIN_TOKENS).min(cap.saturating_add(CONTEXT_OVERHEAD_TOKENS as u32));
+    (min as usize, max as usize)
+}
+
+/// The decision asked by `plain` and its tokens under `render`, between `min` and `max` of them:
+/// the state is cut or padded to fit. A prompt that is not a decision request, or whose question
+/// alone is too long, is read as a [`text_decision`].
+fn fitted_decision<E>(
+    plain: &[u8],
+    (min, max): (usize, usize),
+    render: impl Fn(&keryx_verifiable_inference::decision::DecisionRequest) -> Result<Vec<i32>, E>,
+) -> Result<(keryx_verifiable_inference::decision::DecisionRequest, Vec<i32>), E> {
+    use keryx_verifiable_inference::decision::DecisionRequest;
+    let text = || text_decision(&String::from_utf8_lossy(plain));
+    let asked = DecisionRequest::decode(plain);
+    if asked.is_none() {
+        log::warn!("LlmEngine: the prompt is not a decision request — answering it as a yes/no question");
+    }
+    let mut req = asked.unwrap_or_else(text);
+    let mut tokens = render(&req)?;
+    if tokens.len() > max {
+        let with = |req: &DecisionRequest, state: String| DecisionRequest { state, ..req.clone() };
+        if render(&with(&req, String::new()))?.len() > max {
+            req = text();
+        }
+        let (mut lo, mut hi) = (0usize, req.state.len() + 1);
+        let mut best = with(&req, String::new());
+        tokens = render(&best)?;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cut = with(&req, head_tail_cut(&req.state, mid).unwrap_or_else(|| req.state.clone()));
+            let cut_tokens = render(&cut)?;
+            if cut_tokens.len() <= max {
+                (lo, best, tokens) = (mid, cut, cut_tokens);
+            } else {
+                hi = mid;
+            }
+        }
+        log::warn!("LlmEngine: decision past its {} tokens — reading {} of its {} state bytes", max, best.state.len(), req.state.len());
+        req = best;
+    }
+    if tokens.len() < min {
+        let state = req.state.clone();
+        let (mut lo, mut hi) = (0usize, min - tokens.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            req.state = format!("{state}{}", "\n.".repeat(mid));
+            if render(&req)?.len() >= min {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        req.state = format!("{state}{}", "\n.".repeat(hi));
+        tokens = render(&req)?;
+    }
+    Ok((req, tokens))
+}
+
 /// Answers a decision request (`prompt` = [`decision_prompt_text`]) on the engine hosting `spec`.
 fn run_decision_request(spec: &ModelSpec, prompt: &str, traced: Option<Traced>) -> Option<Generated> {
     let Some(t) = traced else {
@@ -2180,7 +2251,7 @@ fn run_decision_request(spec: &ModelSpec, prompt: &str, traced: Option<Traced>) 
         log::warn!("LlmEngine '{}': decision trace unavailable — response dropped", spec.name);
         return None;
     }
-    match run_decision(&gguf, dev_id, prompt, &t) {
+    match run_decision(spec, &gguf, dev_id, prompt, &t) {
         Ok((answer, trace)) => {
             mark_model_available(&spec.model_id, "generation_success");
             Some(Generated { text: String::new(), decision: Some(answer), trace: Some(trace), device: dev_id })
@@ -2197,29 +2268,29 @@ fn run_decision_request(spec: &ModelSpec, prompt: &str, traced: Option<Traced>) 
 }
 
 /// The traced decision of a request: its answer plaintext and the trace committing to it.
-fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Vec<u8>, crate::trace::ResponseTrace), crate::llama_engine::GenError> {
+fn run_decision(spec: &ModelSpec, gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Vec<u8>, crate::trace::ResponseTrace), crate::llama_engine::GenError> {
     use crate::llama_engine::{trace_decision, trace_labels, GenError};
-    use keryx_verifiable_inference::decision::{cerno_segments, kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
+    use keryx_verifiable_inference::decision::{cerno_segments, kev_segments, pplx_segments, score, DecisionAnswer};
     let fail = |s: &str| GenError::Failed(s.to_string());
     let dev = dev_id as usize;
     let plain = hex::decode(prompt).map_err(|_| fail("decision prompt is not hex"))?;
-    let req = DecisionRequest::decode(&plain).ok_or_else(|| fail("malformed decision request"))?;
     let dctx = crate::trace::decision_ctx(t.tier).ok_or_else(|| fail("no decision head"))?;
     let m = if t.attention { crate::trace::TierManifest::for_attn(t.tier) } else { crate::trace::TierManifest::for_chain(t.tier) }
         .ok_or_else(|| fail("no stage-2 manifest"))?;
     let (_, pctx) = crate::trace::chain_ctx(t.tier).ok_or_else(|| fail("no stage-2 context"))?;
     let prefix = crate::trace::prefix_tokens(&pctx, &t.request_hash);
+    let bounds = decision_bounds(t, crate::models::ctx_window(spec).0);
     let fits = |tokens: &[i32]| {
-        tokens.len() as u32 >= keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len) && tokens.last() == Some(&(dctx.pointer_tok as i32))
+        (bounds.0..=bounds.1).contains(&tokens.len()) && tokens.last() == Some(&(dctx.pointer_tok as i32))
     };
     if !dctx.labels.is_empty() {
         let codes = label_codes(gguf, dev, dctx.labels)?;
+        let segments = if t.tier == crate::trace::CERNO_SLOT { cerno_segments } else { pplx_segments };
+        let (req, tokens) = fitted_decision(&plain, bounds, |req| {
+            let codes = codes.get(..req.options.len()).ok_or_else(|| fail("more options than label codes"))?;
+            render_segments(gguf, dev, segments(req, codes), &prefix, pctx.offset)
+        })?;
         let n = req.options.len();
-        if n > codes.len() {
-            return Err(fail("more options than label codes"));
-        }
-        let render = if t.tier == crate::trace::CERNO_SLOT { cerno_segments } else { pplx_segments };
-        let tokens = render_segments(gguf, dev, render(&req, &codes[..n]), &prefix, pctx.offset)?;
         if !fits(&tokens) {
             return Err(fail("the rendered prompt does not fit the decision shape"));
         }
@@ -2231,7 +2302,7 @@ fn run_decision(gguf: &str, dev_id: u32, prompt: &str, t: &Traced) -> Result<(Ve
         let trace = decision_trace(&m, t.attention, &answer, tokens, d.ubatch, d.leaves, d.seq)?;
         return Ok((answer, trace));
     }
-    let tokens = render_segments(gguf, dev, kev_segments(&req), &prefix, pctx.offset)?;
+    let (req, tokens) = fitted_decision(&plain, bounds, |req| render_segments(gguf, dev, kev_segments(req), &prefix, pctx.offset))?;
     if !fits(&tokens) {
         return Err(fail("the rendered prompt does not fit the decision shape"));
     }
@@ -2332,6 +2403,8 @@ fn decision_trace(
 
 /// Context tokens the node reserves beyond the prompt and the answer budget.
 const CONTEXT_OVERHEAD_TOKENS: usize = 512;
+/// Context positions the engine keeps free past a traced prompt.
+const CONTEXT_MARGIN_TOKENS: u32 = 16;
 
 /// Byte budget of a prompt sure to fit `ctx_floor` with `max_tokens` and the overhead (a token
 /// spans at least one byte).
@@ -2743,6 +2816,119 @@ mod tests {
         assert_eq!(engine_prompt("Say hel\0lo\0."), "Say hello.");
         assert_eq!(engine_prompt("\0\0"), "");
         assert!(std::ffi::CString::new(engine_prompt("a\0b").into_owned()).is_ok());
+    }
+
+    #[test]
+    fn any_text_reads_as_a_decision() {
+        use keryx_verifiable_inference::decision::DecisionRequest;
+        for text in ["", "Reply with exactly: OK", "a\0b", "KXDQ", "\u{fffd}\n\n"] {
+            let req = text_decision(text);
+            assert_eq!(req.state, text.replace('\0', ""));
+            assert_eq!(DecisionRequest::decode(&req.encode()), Some(req));
+        }
+    }
+
+    #[test]
+    fn a_decision_is_fitted_to_its_bounds() {
+        use keryx_verifiable_inference::decision::{DecisionOption, DecisionRequest, QuestionType};
+        // one token per byte, spaces free
+        let render = |r: &DecisionRequest| -> Result<Vec<i32>, ()> {
+            let text = r.options.iter().fold(format!("{}{}", r.state, r.instructions), |t, o| t + &o.key + &o.description);
+            Ok(text.bytes().filter(|b| *b != b' ').map(i32::from).collect())
+        };
+        let ask = |state: String, description: String| DecisionRequest {
+            kind: QuestionType::Choice,
+            state,
+            instructions: "Which one?".into(),
+            options: vec![DecisionOption { key: "a".into(), description }, DecisionOption { key: "b".into(), description: String::new() }],
+        };
+        let short = ask("x".repeat(50), String::new());
+        assert_eq!(fitted_decision(&short.encode(), (1, 100), render).unwrap().0, short);
+        let long = ask("x".repeat(5_000), String::new());
+        let (cut, tokens) = fitted_decision(&long.encode(), (1, 100), render).unwrap();
+        assert_eq!((cut.kind, &cut.instructions, &cut.options), (long.kind, &long.instructions, &long.options));
+        assert!((98..=100).contains(&tokens.len()), "{}", tokens.len());
+        let wide = ask("x".into(), "y".repeat(5_000));
+        let (text, tokens) = fitted_decision(&wide.encode(), (1, 100), render).unwrap();
+        assert_eq!((text.kind, text.options.len()), (QuestionType::Noul, 2));
+        assert!(tokens.len() <= 100);
+        for plain in [vec![b' '; 5_000], ask(" ".repeat(5_000), String::new()).encode()] {
+            let tokens = fitted_decision(&plain, (90, 100), render).unwrap().1;
+            assert!((90..=91).contains(&tokens.len()), "{}", tokens.len());
+        }
+    }
+
+    #[test]
+    fn decision_bounds_mirror_the_node() {
+        let t = |prompt_len, read_cap| Traced { tier: 0, prompt_len, request_hash: [0; 32], chain: true, attention: true, read_cap };
+        assert_eq!(decision_bounds(&t(1_600, None), 65_536), (100, 65_520));
+        assert_eq!(decision_bounds(&t(130_000, Some(100)), 65_536), (100, 612));
+        assert_eq!(decision_bounds(&t(1_600, Some(65_536)), 65_536), (100, 65_520));
+        assert_eq!(decision_bounds(&t(u32::MAX, Some(u32::MAX)), 65_536).1, 65_520);
+    }
+
+    /// Malformed and overlong decisions are answered within their bounds, and their openings verify.
+    /// `KERYX_TEST_MODEL_GPU0=<gguf> cargo test --release -- --ignored malformed_decisions_are_answered --nocapture`
+    #[test]
+    #[ignore]
+    fn malformed_decisions_are_answered() {
+        use crate::trace::TierManifest;
+        use keryx_verifiable_inference::decision::{verify_decision_opening, DecisionAnswer, DecisionOption, DecisionRequest, QuestionType};
+        use keryx_verifiable_inference::opening::DecisionOpening;
+        std::env::set_var("GGML_CUDA_DISABLE_GRAPHS", "1");
+        std::env::set_var("LLAMA_ATTN_ROT_DISABLE", "1");
+        let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+        let gguf_in = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
+        crate::pom::set_testnet(true);
+        init_supported(crate::models::REGISTRY);
+        let spec = crate::models::spec_for_gguf(&gguf_in).expect("registry model");
+        let ctier = crate::models::H19_LINEUP.iter().position(|m| m.model_id == spec.model_id).map(|t| t as u8).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, ctier).expect("trace slot");
+        let dctx = crate::trace::decision_ctx(tier).expect("decision model");
+        let digits: Vec<u8> = (0..130_000u32).map(|i| b'0' + (i.wrapping_mul(2_654_435_761) >> 28) as u8 % 10).collect();
+        let noise: Vec<u8> = (0..130_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let ask = |state: &[u8], options: usize, description: usize| {
+            let options = (0..options).map(|i| DecisionOption { key: format!("k{i}"), description: "7 ".repeat(description) }).collect();
+            DecisionRequest { kind: QuestionType::Choice, state: String::from_utf8(state.to_vec()).unwrap(), instructions: "Which key comes next?".into(), options }.encode()
+        };
+        let cases: [(&str, Vec<u8>, Option<u32>, usize); 14] = [
+            ("long", ask(&digits[..120_000], 3, 1), None, 3),
+            ("long announced", ask(&digits[..120_000], 3, 1), Some(100), 3),
+            ("long options", ask(b"x", 200, 300), Some(100), 2),
+            ("repeated", ask(&digits[..10_000], 3, 1), Some(10_060), 3),
+            ("spaces asked", ask(&[b' '; 120_000], 3, 1), Some(65_536), 3),
+            ("spaces announced", vec![b' '; 130_000], Some(8_000), 2),
+            ("text", b"Reply with exactly: OK".to_vec(), None, 2),
+            ("empty", vec![], None, 2),
+            ("truncated", b"KXDQ\x01\x00\xff\xff\xff\xff".to_vec(), None, 2),
+            ("nul", vec![0; 130_000], None, 2),
+            ("spaces", vec![b' '; 130_000], None, 2),
+            ("digits", digits.clone(), None, 2),
+            ("announced", digits, Some(100), 2),
+            ("noise", noise, None, 2),
+        ];
+        for (name, plain, read_cap, n_options) in cases {
+            let rh = *blake3::hash(name.as_bytes()).as_bytes();
+            let t = Traced { tier, prompt_len: plain.len() as u32, request_hash: rh, chain: true, attention: true, read_cap };
+            let t0 = std::time::Instant::now();
+            let g = run_inference(&spec.model_id, &decision_prompt_text(&plain), 0, Some(t)).unwrap_or_else(|| panic!("{name}: no answer"));
+            let answer = DecisionAnswer::decode(&g.decision.expect("decision")).expect("answer");
+            let tr = g.trace.expect("trace");
+            assert_eq!(answer.scores.len(), n_options, "{name}");
+            let (min, max) = decision_bounds(&t, crate::models::ctx_window(spec).0);
+            assert!((min..=max).contains(&(tr.record.n_prompt as usize)), "{name}: {} positions, {min} to {max} allowed", tr.record.n_prompt);
+            eprintln!("MALFORMED {name}: {} bytes, {} positions, answered in {:.1?}", plain.len(), tr.record.n_prompt, t0.elapsed());
+            let (gguf, dev) = resident_engine(spec).expect("engine");
+            let index = weight_index(spec, &gguf).expect("index");
+            let m = TierManifest::for_attn(tier).unwrap();
+            let (_, pctx) = crate::trace::chain_ctx(tier).unwrap();
+            let seed = *blake3::hash(b"malformed").as_bytes();
+            let bodies = open_pieces(&gguf, dev, &m, &pctx, &tr, &seed, &rh, [3u8; 32], &index, Some(dctx)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).expect("decision piece");
+            let root = tr.record.tokens_root.expect("answer commitment");
+            verify_decision_opening(&m.tier_ctx(&index), &m.chain.unwrap(), &dctx, &tr.record.response_ctx(), &seed, &root, &body).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            eprintln!("MALFORMED {name}: opening verified after {:.1?}", t0.elapsed());
+        }
     }
 
     #[test]
