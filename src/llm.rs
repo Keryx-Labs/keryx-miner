@@ -985,6 +985,14 @@ struct Traced {
     read_cap: Option<u32>,
 }
 
+impl Traced {
+    /// Prompt positions the trace must commit: those of the prompt bytes the announced tokens cover.
+    fn min_prompt_positions(&self) -> u32 {
+        use keryx_verifiable_inference::shape::{min_prompt_positions, PROMPT_BYTES_PER_POSITION};
+        min_prompt_positions(self.prompt_len.min(self.read_cap.unwrap_or(u32::MAX).saturating_mul(PROMPT_BYTES_PER_POSITION)))
+    }
+}
+
 /// A generated answer and, when the tier is audited, the trace an opening needs.
 pub struct Generated {
     pub text: String,
@@ -2175,11 +2183,9 @@ fn text_decision(text: &str) -> keryx_verifiable_inference::decision::DecisionRe
 
 /// Positions a decision of `t` must and may commit under a context of `ctx` tokens.
 fn decision_bounds(t: &Traced, ctx: u32) -> (usize, usize) {
-    use keryx_verifiable_inference::shape::{min_prompt_positions, PROMPT_BYTES_PER_POSITION};
     let cap = t.read_cap.unwrap_or(u32::MAX);
-    let min = min_prompt_positions(t.prompt_len.min(cap.saturating_mul(PROMPT_BYTES_PER_POSITION)));
     let max = ctx.saturating_sub(CONTEXT_MARGIN_TOKENS).min(cap.saturating_add(CONTEXT_OVERHEAD_TOKENS as u32));
-    (min as usize, max as usize)
+    (t.min_prompt_positions() as usize, max as usize)
 }
 
 /// The decision asked by `plain` and its tokens under `render`, between `min` and `max` of them:
@@ -2510,7 +2516,7 @@ fn run_inference(model_id: &[u8; 32], prompt: &str, max_tokens: usize, traced: O
             return crate::llama_engine::generate(&gguf, dev_id as usize, &templated, max_tokens).map(|text| (text, None));
         };
         let (chain, attention) = (t.chain, t.attention);
-        let min_prompt = keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len);
+        let min_prompt = t.min_prompt_positions();
         let per_position = keryx_verifiable_inference::shape::ANSWER_BYTES_PER_POSITION;
         let ctx = owned_ctx.as_ref();
         let parts = ctx.and_then(|_| format_prompt_parts(spec.name, prompt));
@@ -2865,6 +2871,35 @@ mod tests {
         assert_eq!(decision_bounds(&t(130_000, Some(100)), 65_536), (100, 612));
         assert_eq!(decision_bounds(&t(1_600, Some(65_536)), 65_536), (100, 65_520));
         assert_eq!(decision_bounds(&t(u32::MAX, Some(u32::MAX)), 65_536).1, 65_520);
+    }
+
+    /// A prompt far longer than it announces is answered within the positions the node accepts.
+    /// `KERYX_TEST_MODEL_GPU0=<gguf> cargo test --release -- --ignored a_prompt_past_its_announced_tokens --nocapture`
+    #[test]
+    #[ignore]
+    fn a_prompt_past_its_announced_tokens_stays_within_them() {
+        std::env::set_var("GGML_CUDA_DISABLE_GRAPHS", "1");
+        std::env::set_var("LLAMA_ATTN_ROT_DISABLE", "1");
+        let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
+        let gguf_in = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
+        crate::pom::set_testnet(true);
+        init_supported(crate::models::REGISTRY);
+        let spec = crate::models::spec_for_gguf(&gguf_in).expect("registry model");
+        let ctier = crate::models::H19_LINEUP.iter().position(|m| m.model_id == spec.model_id).map(|t| t as u8).expect("tiered model");
+        let tier = crate::trace::slot(&spec.model_id, ctier).expect("trace slot");
+        let digits: String = (0..130_000u32).map(|i| char::from(b'0' + (i.wrapping_mul(2_654_435_761) >> 28) as u8 % 10)).collect();
+        let mut bad = 0;
+        for (name, prompt, cap) in [("short", "Say hello.".to_string(), 10u32), ("digits", digits, 100), ("spaces", " ".repeat(130_000), 100), ("one", "a ".repeat(65_000), 1), ("spaces 8000", " ".repeat(130_000), 8_000)] {
+            let rh = *blake3::hash(name.as_bytes()).as_bytes();
+            let t = Traced { tier, prompt_len: prompt.len() as u32, request_hash: rh, chain: true, attention: true, read_cap: Some(cap) };
+            let g = run_inference(&spec.model_id, &prompt, 32, Some(t)).unwrap_or_else(|| panic!("{name}: no answer"));
+            let n = g.trace.expect("trace").record.n_prompt;
+            let (min, max) = ((t.prompt_len / 16).min(cap), cap + CONTEXT_OVERHEAD_TOKENS as u32);
+            let ok = (min..=max).contains(&n);
+            bad += !ok as u32;
+            eprintln!("ANNOUNCED {name}: {} bytes, {cap} announced, {n} positions, {min} to {max} allowed: {}, text {:?}", prompt.len(), if ok { "ok" } else { "REFUSED" }, g.text.chars().take(80).collect::<String>());
+        }
+        assert_eq!(bad, 0);
     }
 
     /// Malformed and overlong decisions are answered within their bounds, and their openings verify.
