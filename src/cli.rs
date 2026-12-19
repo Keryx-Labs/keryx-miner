@@ -212,12 +212,6 @@ pub struct Opt {
     )]
     pub mine_when_not_synced: bool,
 
-    #[clap(
-        long = "serve-underpaid",
-        help = "Also answer requests paid below the guaranteed price (the network does not require an answer to them)"
-    )]
-    pub serve_underpaid: bool,
-
     #[cfg(feature = "block-celebration")]
     #[clap(
         long = "block-celebration",

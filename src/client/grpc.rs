@@ -282,7 +282,7 @@ struct TraceContext {
 
 /// An AI request read from a transaction: raw payload, model id, prompt, plaintext prompt length,
 /// max tokens, inference reward, private state.
-type ExtractedRequest = (Vec<u8>, [u8; 32], String, u32, usize, u64, Option<PrivateRequest>, Option<u32>, (usize, Option<u32>));
+type ExtractedRequest = (Vec<u8>, [u8; 32], String, u32, usize, u64, Option<PrivateRequest>, Option<u32>);
 
 /// A traced response, kept until its draw is settled and its opening window closes.
 struct PendingTrace {
@@ -804,8 +804,6 @@ pub struct KeryxdHandler {
 
     /// Stable IDs of requests skipped because no ready model could serve them.
     ai_skipped_unready: std::collections::HashSet<String>,
-    /// Requests seen paying below the guaranteed price, logged once.
-    ai_skipped_underpaid: std::collections::HashSet<String>,
 }
 
 #[async_trait(?Send)]
@@ -1056,7 +1054,6 @@ impl KeryxdHandler {
             served_requests_order,
             strike_burns_reported: std::collections::HashSet::new(),
             ai_skipped_unready: std::collections::HashSet::new(),
-            ai_skipped_underpaid: std::collections::HashSet::new(),
         });
         handler.restore_parked();
         Ok(handler)
@@ -1264,7 +1261,7 @@ impl KeryxdHandler {
                             };
                             (prompt, req.prompt.len() as u32, None)
                         };
-                        Some((raw, req.model_id, prompt, prompt_len, req.max_tokens as usize, req.inference_reward, private, Self::read_cap(&req), Self::sealed_size(&req)))
+                        Some((raw, req.model_id, prompt, prompt_len, req.max_tokens as usize, req.inference_reward, private, Self::read_cap(&req)))
                     })
                 } else if !tx.inputs.is_empty() && !private_era {
                     // KRX:AI:1: JSON format — model routed by "m" field, skipped if not loaded.
@@ -1272,14 +1269,14 @@ impl KeryxdHandler {
                         Self::parse_krx_ai_payload(&raw).and_then(|(model_name, prompt, max_tokens)| {
                             let model_id = keryx_miner::models::find(&model_name)?.model_id;
                             let prompt_len = prompt.len() as u32;
-                            Some((raw, model_id, prompt, prompt_len, max_tokens, 0u64, None, None, (prompt_len as usize, None)))
+                            Some((raw, model_id, prompt, prompt_len, max_tokens, 0u64, None, None))
                         })
                     })
                 } else {
                     None // coinbase — skip
                 };
 
-            if let Some((raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private, read_cap, sealed_size)) = extracted {
+            if let Some((raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private, read_cap)) = extracted {
                 let txid_hex = tx
                     .verbose_data
                     .as_ref()
@@ -1309,18 +1306,6 @@ impl KeryxdHandler {
                 }
                 if self.ai_answered_by_me.contains(&stable_id) {
                     log::debug!("Inference: skipping AiRequest id={} — already answered by this miner", stable_id);
-                    continue;
-                }
-                if let Some(guaranteed) = self.underpaid(&model_id, sealed_size, max_tokens as u32, inference_reward) {
-                    if self.ai_skipped_underpaid.insert(stable_id.clone()) {
-                        info!(
-                            "Inference: AiRequest id={} pays {:.4} KRX, below the guaranteed {:.4} KRX — not served (--serve-underpaid to serve it)",
-                            stable_id, inference_reward as f64 / 1e8, guaranteed as f64 / 1e8
-                        );
-                        if self.ai_skipped_underpaid.len() > MAX_AI_SEEN_IDS {
-                            self.ai_skipped_underpaid.clear();
-                        }
-                    }
                     continue;
                 }
                 if !self.ai_seen_prefixes.contains(&stable_id) {
@@ -1411,22 +1396,6 @@ impl KeryxdHandler {
                 Some((String::new(), 0, Some(PrivateRequest::Unreadable)))
             }
         }
-    }
-
-    /// Sealed prompt bytes of `req` and the tokens it announces, as the node counts them for its price.
-    fn sealed_size(req: &keryx_inference::AiRequestPayload) -> (usize, Option<u32>) {
-        keryx_inference::PrivateRequestEnvelope::parse(&req.prompt)
-            .map_or((req.prompt.len(), None), |e| (e.sealed_len().saturating_sub(keryx_inference::private::PRIVATE_TAG_LEN), e.prompt_tokens))
-    }
-
-    /// The guaranteed reward a request pays less than, when this rig does not serve such requests.
-    fn underpaid(&self, model_id: &[u8; 32], (sealed_len, prompt_tokens): (usize, Option<u32>), max_tokens: u32, reward: u64) -> Option<u64> {
-        let daa = self.last_known_daa;
-        if SERVE_UNDERPAID.load(Ordering::Relaxed) || daa < keryx_miner::pom::h19_activation_daa() {
-            return None;
-        }
-        let tier = keryx_miner::models::pom_tier_index(model_id, daa)?;
-        keryx_miner::trace::guaranteed_reward_h19(tier, sealed_len, prompt_tokens, max_tokens).filter(|g| reward < *g)
     }
 
     /// Most prompt tokens a responder reads of a sealed request: the announced count, else
@@ -4057,13 +4026,6 @@ struct Parked {
 }
 
 static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
-
-/// Answer requests paid below the guaranteed price too.
-static SERVE_UNDERPAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_serve_underpaid(on: bool) {
-    SERVE_UNDERPAID.store(on, Ordering::Relaxed);
-}
 
 /// Last DAA score a closed connection knew of.
 static LAST_KNOWN_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

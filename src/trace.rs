@@ -866,31 +866,9 @@ pub fn audited(seed: &Hash) -> bool {
 const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35, 35];
 /// Most answer tokens each H19 tier counts. MUST equal the node's `AI_REQUEST_MAX_TOKENS_CAPS_H19`.
 const MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768, 32_768];
-/// Price of each H19 tier, in 1e-8 USD per 1 000 prompt tokens. MUST equal the node's
-/// `INFERENCE_PRICES_H19`.
-const PRICES_H19: &[u64] = &[500, 800, 1_000, 1_300, 1_600, 1_700, 1_900, 2_200, 2_500];
-/// Prompt tokens a request pays for, at least; an answer token costs `ANSWER_PRICE_FACTOR` of them.
-const PRICE_MIN_TOKENS: u64 = 1_000;
-/// Sealed prompt bytes that cost one prompt token, at least.
-const PRICE_BYTES_PER_TOKEN: u64 = 4;
-/// Prompt tokens a sealed byte of a request without an announced count may stand for.
+/// Prompt tokens a sealed byte of a request without an announced count may stand for. MUST equal
+/// the node's `SEALED_BYTE_TOKENS_H19`.
 pub const SEALED_BYTE_TOKENS: u32 = 10;
-const ANSWER_PRICE_FACTOR: u64 = 6;
-/// KRX per USD from which a drawn miner must answer.
-const GUARANTEED_KRX_PER_USD: u64 = 1_000;
-
-/// Least `inference_reward`, in sompi, that obligates the miners of H19 `tier` to answer a
-/// request of `sealed_len` prompt bytes announcing `prompt_tokens` and asking for `max_tokens`.
-/// Mirror of the node's `inference_reward_guaranteed_h19`.
-pub fn guaranteed_reward_h19(tier: u8, sealed_len: usize, prompt_tokens: Option<u32>, max_tokens: u32) -> Option<u64> {
-    let per_kilotoken = *PRICES_H19.get(tier as usize)?;
-    let floor = *crate::models::CONTEXT_FLOORS_H19.get(tier as usize)?;
-    let read = prompt_tokens.unwrap_or_else(|| (sealed_len.min(u32::MAX as usize) as u32).saturating_mul(SEALED_BYTE_TOKENS).min(floor));
-    let prompt = (read as u64).max((sealed_len as u64).div_ceil(PRICE_BYTES_PER_TOKEN)).max(PRICE_MIN_TOKENS);
-    let units = prompt + max_tokens as u64 * ANSWER_PRICE_FACTOR;
-    let price = (per_kilotoken * GUARANTEED_KRX_PER_USD * units).div_ceil(1_000);
-    Some(price - price.div_ceil(10))
-}
 
 /// Generations a first opening and an attention phase are each allowed from H19.
 const FIRST_OPENING_GENERATIONS: u64 = 3;
@@ -2216,17 +2194,6 @@ pub fn opening_signature_message(body: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn guaranteed_reward_matches_the_node() {
-        assert_eq!(guaranteed_reward_h19(8, 0, None, 32_768), Some(444_618_000));
-        assert_eq!(guaranteed_reward_h19(8, 0, Some(64_000), 0), Some(144_000_000));
-        // Same vectors as the node: tokens, size, no announcement.
-        for (sealed, tokens, units) in [(23_606, Some(62_500), 62_500), (250_000, Some(62_500), 62_500), (131_072, Some(1), 32_768), (10, Some(1), 1_000), (1_000, None, 10_000), (50_000, None, 65_536)] {
-            assert_eq!(guaranteed_reward_h19(2, sealed, tokens, 0), Some(units * 900), "{sealed} {tokens:?}");
-        }
-        assert_eq!(guaranteed_reward_h19(9, 1_000, None, 0), None);
-    }
 
     /// A position of the tier-5 attention manifest holds its selection leaves before the meta
     /// leaf, as many as the engine writes.
