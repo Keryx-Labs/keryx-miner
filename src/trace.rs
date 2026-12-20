@@ -871,9 +871,9 @@ pub fn audited(seed: &Hash) -> bool {
 
 /// Generation allowance of each H19 tier, in hundredths of a DAA per token. MUST equal the node's
 /// `SERVICE_WINDOW_RATE_H19`.
-const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35, 35];
+const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 35, 35, 35];
 /// Most answer tokens each H19 tier counts. MUST equal the node's `AI_REQUEST_MAX_TOKENS_CAPS_H19`.
-const MAX_TOKENS_CAPS_H19: &[u32] = &[16_384, 16_384, 16_384, 16_384, 16_384, 32_768, 32_768, 32_768, 32_768];
+const MAX_TOKENS_CAPS_H19: &[u32] = &[4_096; 9];
 /// Prompt tokens a sealed byte of a request without an announced count may stand for. MUST equal
 /// the node's `SEALED_BYTE_TOKENS_H19`.
 pub const SEALED_BYTE_TOKENS: u32 = 10;
@@ -1003,7 +1003,7 @@ pub fn opening_window_daa(tier: u8, max_tokens: u32, generated: u32, accepted_da
 /// Work of `prompt_passes` passes over a prompt of `n_prompt` positions and of `n_gen` generated
 /// tokens, at the per-position rates of the node's windows.
 pub fn work_daa(tier: u8, n_prompt: u32, n_gen: u32, prompt_passes: u64) -> u64 {
-    const MAX_TOKENS_CAP: u32 = 32_768;
+    const MAX_TOKENS_CAP: u32 = 4_096;
     const MAX_PROMPT: u32 = 131_072;
     let per_token: u64 = match tier {
         0..=2 => 2,
@@ -2409,7 +2409,7 @@ mod tests {
     fn work_follows_the_node_rates() {
         assert_eq!(work_daa(0, 1_000, 100, 3), 300 + 200);
         assert_eq!(work_daa(4, 1_000, 100, 1), 100 + 400);
-        assert_eq!(work_daa(3, 1_000_000, 10_000, 2), 2 * 13_107 + 10_000 * 3);
+        assert_eq!(work_daa(3, 1_000_000, 10_000, 2), 2 * 13_107 + 4_096 * 3);
         assert_eq!(work_daa(u8::MAX, 0, 10, 1), 40);
     }
 

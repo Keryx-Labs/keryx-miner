@@ -799,8 +799,8 @@ mod tests {
         assert_eq!(pom_tier_index(&DEEPSEEK_V4_1_FLASH.model_id, daa), None);
         assert_eq!(pom_tier_index(&GEMMA_4_26B_A4B.model_id, daa), None);
         assert_eq!(pom_tier_index(&QWEN3_8_27B_TURBO.model_id, daa), None);
-        assert_eq!(crate::trace::service_work_daa(5, 1_000, 100, daa), 50 + 35);
-        assert_eq!(crate::trace::service_work_daa(0, 0, 20_000, daa), 90 * 16_384 / 100 + 1);
+        assert_eq!(crate::trace::service_work_daa(5, 1_000, 100, daa), 50 + 70);
+        assert_eq!(crate::trace::service_work_daa(0, 0, 20_000, daa), 90 * 4_096 / 100 + 1);
     }
 
     /// From the H18 gate the lineup models replace every H14 model, tier for tier.
