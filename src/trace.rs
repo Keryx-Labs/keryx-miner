@@ -871,7 +871,7 @@ pub fn audited(seed: &Hash) -> bool {
 
 /// Generation allowance of each H19 tier, in hundredths of a DAA per token. MUST equal the node's
 /// `SERVICE_WINDOW_RATE_H19`.
-const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 35, 35, 35];
+const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 70, 70, 70];
 /// Most answer tokens each H19 tier counts. MUST equal the node's `AI_REQUEST_MAX_TOKENS_CAPS_H19`.
 const MAX_TOKENS_CAPS_H19: &[u32] = &[4_096; 9];
 /// Prompt tokens a sealed byte of a request without an announced count may stand for. MUST equal
