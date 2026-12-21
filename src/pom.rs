@@ -1603,8 +1603,8 @@ const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
 pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
 /// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
 const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
-/// Mainnet H19 gate, not scheduled. MUST equal the node's mainnet `h19_activation`.
-pub const H19_ACTIVATION_DAA: u64 = u64::MAX;
+/// Mainnet H19 gate. MUST equal the node's `H19_ACTIVATION_DAA`.
+pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
 /// Testnet H19 gate. MUST equal the node's `TESTNET_H19_ACTIVATION_DAA`.
 const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
 
