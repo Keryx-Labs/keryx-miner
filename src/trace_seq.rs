@@ -274,15 +274,28 @@ impl AttnDraw {
         Some(out)
     }
 
-    /// The captures of every leaf phase, when the children of the root are the leaves.
-    pub fn leaf_captures(&self) -> Option<Vec<(u32, u32)>> {
-        if self.dsa.is_some() || self.tree.depth() != 1 {
+    /// The captures of every leaf phase, none past `max`.
+    pub fn leaf_captures(&self, max: usize) -> Option<Vec<(u32, u32)>> {
+        if self.dsa.is_some() && self.keep.is_none() {
             return None;
         }
-        let n = self.children(&[])?.len() as u64;
+        let depth = self.tree.depth() as usize;
         let mut out = Vec::new();
-        for i in 0..n {
-            out.extend(self.captures(&[i])?);
+        let mut stack: Vec<Vec<u64>> = vec![Vec::new()];
+        while let Some(path) = stack.pop() {
+            if path.len() == depth {
+                out.extend(self.captures(&path)?);
+                if out.len() > max {
+                    return None;
+                }
+                continue;
+            }
+            let n = self.children(&path)?.len() as u64;
+            for i in 0..n {
+                let mut child = path.clone();
+                child.push(i);
+                stack.push(child);
+            }
         }
         out.sort_unstable();
         out.dedup();

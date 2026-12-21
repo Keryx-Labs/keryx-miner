@@ -1140,6 +1140,14 @@ fn prefix_self_check(spec: &ModelSpec, gguf: &str, dev_id: u32, tier: u8) -> Res
 struct Prefetch {
     caps: crate::trace::Captures,
     spans: Vec<(crate::trace_seq::SpanPlan, Vec<u8>, Vec<[u8; 32]>)>,
+    ranges: Vec<crate::llama_engine::RangeRows>,
+}
+
+impl Prefetch {
+    /// The capture `w`, read or cut from a range.
+    fn get(&self, w: &(u32, u32)) -> Option<Vec<u8>> {
+        self.caps.get(w).cloned().or_else(|| self.ranges.iter().find(|r| r.range.leaf == w.1).and_then(|r| r.row(w.0)).map(<[u8]>::to_vec))
+    }
 }
 
 thread_local! {
@@ -1160,7 +1168,7 @@ fn prefetched_caps(wanted: &[(u32, u32)]) -> Option<crate::trace::Captures> {
     PREFETCH.with(|p| {
         let p = p.borrow();
         let p = p.as_ref()?;
-        wanted.iter().map(|w| p.caps.get(w).map(|b| (*w, b.clone()))).collect()
+        wanted.iter().map(|w| p.get(w).map(|b| (*w, b))).collect()
     })
 }
 
@@ -1211,7 +1219,7 @@ fn prefetch_opening(
             } else {
                 caps.extend(d.captures(&[]).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
                 plans.extend(d.spans(m, rec.n_pos as u64, &[]).unwrap_or_default());
-                anchors.extend(d.leaf_captures().unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
+                anchors.extend(d.leaf_captures(ATTN_LEAF_ANCHORS).unwrap_or_default().into_iter().map(|(t, l)| (t, l, leaf_cap(m, l))));
             }
         }
         if m.chain.is_some_and(|c| c.n_recur > 0) {
@@ -1252,6 +1260,7 @@ fn prefetch_opening(
         let (leaf, width) = (2 * dctx.head_rank + 1, 4 * m.entry(dctx.head_rank as u64).m as usize);
         caps.extend(crate::trace::decision_positions(&trace.tokens, rec.n_prompt, dctx).into_iter().map(|t| (t, leaf, width)));
     }
+    let ranges = if crate::llama_engine::has_range_capture(gguf, dev_id as usize) { drawn_ranges(m, trace, seed) } else { Vec::new() };
     caps.sort_unstable();
     caps.dedup_by_key(|c| (c.0, c.1));
     if !anchors.is_empty() {
@@ -1266,18 +1275,17 @@ fn prefetch_opening(
     let (groups, at) = crate::trace_seq::merge_spans(&plans);
     let max_chunks = crate::trace_seq::max_chunks(&plans);
     let started = Instant::now();
-    let mut got = Prefetch { caps: Default::default(), spans: Vec::new() };
+    let mut got = Prefetch { caps: Default::default(), spans: Vec::new(), ranges: Vec::new() };
     let mut passes = 0;
     let chunks: Vec<&[(u32, u32, usize)]> = if caps.is_empty() { vec![&[]] } else { replay_chunks(&caps) };
     for (i, chunk) in chunks.iter().enumerate() {
         let spans_now: &[(u32, u64, u64)] = if i == 0 { &groups } else { &[] };
-        if chunk.is_empty() && spans_now.is_empty() {
+        let ranges_now: &[crate::llama_engine::LeafRange] = if i == 0 { &ranges } else { &[] };
+        if chunk.is_empty() && spans_now.is_empty() && ranges_now.is_empty() {
             continue;
         }
-        let slot = chunk.iter().map(|c| c.2).max().unwrap_or(0).div_ceil(4) * 4;
-        let wanted: Vec<(u32, u32)> = chunk.iter().map(|c| (c.0, c.1)).collect();
-        let result = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &wanted, slot.max(4), spans_now, max_chunks);
-        let (leaves, seq) = match result {
+        let result = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, chunk, spans_now, max_chunks, ranges_now);
+        let (leaves, seq, rows) = match result {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("Trace: single-pass replay of the opening failed ({e}); the pieces replay on their own");
@@ -1285,6 +1293,7 @@ fn prefetch_opening(
             }
         };
         passes += 1;
+        got.ranges.extend(rows);
         got.caps.extend(chunk.iter().zip(leaves).map(|(c, b)| ((c.0, c.1), b[..b.len().min(c.2)].to_vec())));
         if !spans_now.is_empty() {
             let Some(split) = crate::trace_seq::split_captures(&plans, &groups, &at, seq) else {
@@ -1295,7 +1304,7 @@ fn prefetch_opening(
         }
     }
     let (caps2, plans2) = drawn_from_replay(m, trace, seed, &got.caps);
-    let caps2: Vec<(u32, u32, usize)> = caps2.into_iter().filter(|c| !got.caps.contains_key(&(c.0, c.1))).collect();
+    let caps2: Vec<(u32, u32, usize)> = caps2.into_iter().filter(|c| got.get(&(c.0, c.1)).is_none()).collect();
     let plans2: Vec<crate::trace_seq::SpanPlan> = plans2.into_iter().filter(|p| spans_from(&got.spans, std::slice::from_ref(p)).is_none()).collect();
     if !caps2.is_empty() || !plans2.is_empty() {
         let (groups, at) = crate::trace_seq::merge_spans(&plans2);
@@ -1303,9 +1312,7 @@ fn prefetch_opening(
         let chunks: Vec<&[(u32, u32, usize)]> = if caps2.is_empty() { vec![&[]] } else { replay_chunks(&caps2) };
         for (i, chunk) in chunks.iter().enumerate() {
             let spans_now: &[(u32, u64, u64)] = if i == 0 { &groups } else { &[] };
-            let slot = chunk.iter().map(|c| c.2).max().unwrap_or(0).div_ceil(4) * 4;
-            let wanted: Vec<(u32, u32)> = chunk.iter().map(|c| (c.0, c.1)).collect();
-            let Ok((leaves, seq)) = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, &wanted, slot.max(4), spans_now, max_chunks) else {
+            let Ok((leaves, seq, _)) = crate::llama_engine::replay_all(gguf, dev_id as usize, &trace.tokens, rec.n_prompt, chunk, spans_now, max_chunks, &[]) else {
                 break;
             };
             passes += 1;
@@ -1319,13 +1326,53 @@ fn prefetch_opening(
         }
     }
     log::info!(
-        "Trace: opening replayed in {passes} pass(es) for {} capture(s) and {} span(s) in {:.0} s",
+        "Trace: opening replayed in {passes} pass(es) for {} capture(s), {} span(s) and {} range(s) in {:.0} s",
         got.caps.len(),
         got.spans.len(),
+        got.ranges.len(),
         started.elapsed().as_secs_f64()
     );
     PREFETCH.with(|p| *p.borrow_mut() = Some(got));
     guard
+}
+
+/// Ranges a first replay captures whole: the keys (and values) of a sparse attention layer and the
+/// indexer keys (and gates) of the selection layer, up to their drawn positions. None past the
+/// byte budget.
+fn drawn_ranges(m: &crate::trace::TierManifest, trace: &crate::trace::ResponseTrace, seed: &[u8; 32]) -> Vec<crate::llama_engine::LeafRange> {
+    use crate::llama_engine::{LeafRange, REPLAY_ALL_MAX_RANGES, REPLAY_ALL_RANGE_BYTES};
+    use crate::trace::leaf_cap;
+    let rec = &trace.record;
+    let mut out = Vec::new();
+    if trace.seq.is_none() {
+        return out;
+    }
+    let mut push = |leaf: u32, lo: u64, hi: u64| {
+        if lo < hi && !out.iter().any(|r: &LeafRange| r.leaf == leaf) {
+            out.push(LeafRange { leaf, lo: lo as u32, hi: hi as u32, size: leaf_cap(m, leaf) });
+        }
+    };
+    if crate::trace_dsv41::draw_comp_attn(m, rec, seed).is_none() {
+        if let Some(d) = crate::trace_seq::draw_attn(m, rec, seed).filter(|d| d.dsa.is_some()) {
+            let a = &d.links;
+            push(2 * a.k + 1, d.start, d.t + 1);
+            if a.mla_rank == 0 && a.v != a.k {
+                push(2 * a.v + 1, d.start, d.t + 1);
+            }
+        }
+    }
+    if m.chain.is_some_and(|c| c.n_sel > 0 && c.n_comp == 0) {
+        if let Some((d, t)) = crate::trace_seq::draw_sel(m, rec, seed).and_then(|d| d.t.map(|t| (d, t))) {
+            push(2 * d.dsa.ik + 1, 0, t + 1);
+            if d.dsa.mean.is_none() {
+                push(2 * d.dsa.ig + 1, 0, t + 1);
+            }
+        }
+    }
+    if out.len() > REPLAY_ALL_MAX_RANGES || out.iter().map(|r| r.bytes()).sum::<usize>() > REPLAY_ALL_RANGE_BYTES {
+        return Vec::new();
+    }
+    out
 }
 
 /// Captures and spans drawn from what a first replay read: the attention root over the selected
@@ -1364,19 +1411,19 @@ fn drawn_from_replay(
     (caps, plans)
 }
 
-/// `caps` cut into single-pass replays, each within the capture count and slot bytes one arms.
+/// `caps` cut into single-pass replays, each within the capture count and bytes one arms.
 fn replay_chunks(caps: &[(u32, u32, usize)]) -> Vec<&[(u32, u32, usize)]> {
     use crate::llama_engine::{REPLAY_ALL_ARM_BYTES, REPLAY_ALL_MAX_CAPTURES};
     let mut out = Vec::new();
-    let (mut start, mut slot) = (0usize, 4usize);
+    let (mut start, mut bytes) = (0usize, 0usize);
     for (i, c) in caps.iter().enumerate() {
-        let s = slot.max(c.2.div_ceil(4) * 4);
-        if i > start && (i - start >= REPLAY_ALL_MAX_CAPTURES || s * (i - start + 1) > REPLAY_ALL_ARM_BYTES) {
+        let b = c.2.max(4).div_ceil(4) * 4;
+        if i > start && (i - start >= REPLAY_ALL_MAX_CAPTURES || bytes + b > REPLAY_ALL_ARM_BYTES) {
             out.push(&caps[start..i]);
             start = i;
-            slot = c.2.div_ceil(4) * 4;
+            bytes = b;
         } else {
-            slot = s;
+            bytes += b;
         }
     }
     if start < caps.len() {
@@ -1548,7 +1595,7 @@ fn open_attention_with(
     if path.is_empty() && !d.leaf(path) {
         let spans = plans.iter().zip(spans).map(|(p, c)| (*p, c.bytes, c.cvs)).collect();
         let mut caps = caps;
-        if let Some(anchors) = d.leaf_captures().and_then(|w| prefetched_caps(&w)).filter(|a| crate::trace::captures_match(rec, a)) {
+        if let Some(anchors) = d.leaf_captures(ATTN_LEAF_ANCHORS).and_then(|w| prefetched_caps(&w)).filter(|a| crate::trace::captures_match(rec, a)) {
             caps.extend(anchors);
         }
         attn_replay_put(key, AttnReplay { caps, spans });
@@ -1667,6 +1714,9 @@ const SEEDED_OVERHEAD: usize = 33;
 
 /// Leaf anchors of a compressed attention point captured with its opening, at most.
 const COMP_LEAF_ANCHORS: usize = 64;
+
+/// Most anchor captures of the leaf phases one opening replays ahead.
+const ATTN_LEAF_ANCHORS: usize = 32_768;
 
 /// The recurrent opening of the draw of `seed`, checked as the node checks it.
 #[allow(clippy::too_many_arguments)]
