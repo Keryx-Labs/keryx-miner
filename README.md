@@ -2,7 +2,7 @@
 
 A high-performance GPU miner for **Keryx**.
 
-Proof of work is **PoM — Proof of Model**: every nonce walks the weights of the AI model your GPU holds, so mining requires genuine possession of that model, and the tier you prove scales your share of the block reward. The same resident model answers on-chain inference requests (**OPoI** — Optimistic Proof of Inference).
+Proof of work is **PoM — Proof of Model**: every nonce walks the weights of the AI model your GPU holds, so mining requires genuine possession of that model, and the tier you prove scales your share of the block reward. The same resident model answers the network's inference requests.
 
 ---
 
@@ -16,7 +16,7 @@ Download the latest release from the [Releases page](https://github.com/Keryx-La
 | `keryx-miner-<version>_hiveos.tar.gz` | HiveOS rigs (install as a custom miner from the archive URL) |
 | `keryx-miner-<version>-win64-amd64.zip` | Windows 10/11 |
 
-Every package carries native CUDA kernels for **every GPU from Volta to Blackwell** (sm_70 to sm_120: GTX 16xx, RTX 20/30/40/50, V100, A100, H100, B200) and the CUDA runtime libraries it needs, next to the binary. The only host requirement is an NVIDIA driver from the CUDA 12 era (**525 or newer**; HiveOS 535 included). Pascal (GTX 10xx) cannot hold the smallest model and is not supported.
+Every package carries native CUDA kernels for **every GPU from Turing to Blackwell** (RTX 20/30/40/50, RTX PRO 6000, A100, H100, H200, B200) and the CUDA runtime libraries it needs, next to the binary. The host needs an NVIDIA driver **595 or newer**, and the card at least **8 GB of VRAM**, which the smallest model takes. GTX 16xx cards have less than that and cannot mine. Volta (V100) and Pascal (GTX 10xx) are not supported: their drivers stop before 595.
 
 ---
 
@@ -70,11 +70,17 @@ One tier, one model. The flag you pick decides which model your GPU must hold, a
 
 | Flag | Model | Quant | Min VRAM |
 |------|-------|-------|----------|
-| `--very-light` | Qwen3.5-9B-abliterated | Q5_K_M | 8 GB+ |
-| `--light` | GLM-4-9B-0414 | Q6_K | 12 GB+ |
-| *(none, default)* | Gemma-4-12B-abliterated | Q6_K | 16 GB+ |
-| `--high` | Qwen3.6-27B | Q4_K_M | 24 GB+ |
-| `--very-high` | Kimi-Linear-48B | Q4_K_M | 32 GB+ |
+| `--very-light` | Kev-4B | Q8_0 | 8 GB+ |
+| `--light` | GLiDE-9B | Q8_0 | 12 GB+ |
+| *(none, default)* | Gemma-4-26B-A4B | IQ3_M | 16 GB+ |
+| `--high` | Cerno-27B | Q4_K_M | 24 GB+ |
+| `--very-high` | Inkling-2-Mini | Q6_K | 32 GB+ |
+| `--ultra` | Qwen4-35B-A3B | Q8_0 | 48 GB+ |
+| `--very-ultra` | Ling-3.2-air | IQ4_XS | 80 GB+ |
+| `--max` | GLM-5.3-Flash | IQ2_XXS | 96 GB+ |
+| `--very-max` | DeepSeek-V4.1-Flash | IQ2_XXS | 141 GB+ |
+
+This is the First Contact lineup. Until First Contact activates on the network, the previous lineup applies (see `--help`). Two tiers also read lookup tables from host memory, on top of the VRAM above: `--ultra` (Qwen4 n-gram table) needs about 24 GB of free system RAM, and `--very-max` (DeepSeek Engram tables) about 120 GB.
 
 Tiers are **not cumulative**: each one serves exactly one model, and a card that cannot hold the model you asked for falls back to a tier it can actually serve.
 
@@ -88,7 +94,7 @@ The model is loaded **on demand** when a request arrives and cached between requ
 
 ### Faster proof build (optional)
 
-`--resident-tree` holds the full Merkle tree in RAM, so building a block's proof is a lookup instead of an on-the-fly recompute. It needs roughly **2× the model size in system RAM** (not VRAM) — about 13 GB for the smallest tier, ~40 GB for the largest. If the machine doesn't have the RAM, the miner logs a warning and keeps the default disk-backed path, so enabling it is always safe.
+`--resident-tree` holds the full Merkle tree in RAM, so building a block's proof is a lookup instead of an on-the-fly recompute. It needs roughly **2× the model size in system RAM** (not VRAM). If the machine doesn't have the RAM, the miner logs a warning and keeps the default disk-backed path, so enabling it is always safe.
 
 ```bash
 ./keryx-miner --mining-address keryx:YOUR_ADDRESS --resident-tree
@@ -106,20 +112,24 @@ Point it somewhere else with `--models-dir /path/to/models` (or the `KERYX_MODEL
 
 If IPFS is slow or blocked on your network, download the archive and unzip it into that models folder. Keep the folder name exactly as listed below, and use `--ipfs-url` if you would rather point at a different gateway.
 
-| Model | Hugging Face | Direct | Torrent |
-|-------|--------------|--------|---------|
-| Qwen3.5-9B-abliterated | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Qwen3.5-9B-abliterated.zip) | [zip](https://keryx-labs.com/Qwen3.5-9B-abliterated.zip) | [torrent](https://keryx-labs.com/Qwen3.5-9B-abliterated.zip.torrent) |
-| GLM-4-9B-0414 | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/GLM-4-9B-0414.zip) | [zip](https://keryx-labs.com/GLM-4-9B-0414.zip) | [torrent](https://keryx-labs.com/GLM-4-9B-0414.zip.torrent) |
-| Gemma-4-12B-abliterated | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Gemma-4-12B-abliterated.zip) | [zip](https://keryx-labs.com/Gemma-4-12B-abliterated.zip) | [torrent](https://keryx-labs.com/Gemma-4-12B-abliterated.zip.torrent) |
-| Qwen3.6-27B | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Qwen3.6-27B.zip) | [zip](https://keryx-labs.com/Qwen3.6-27B.zip) | [torrent](https://keryx-labs.com/Qwen3.6-27B.zip.torrent) |
-| Kimi-Linear-48B | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Kimi-Linear-48B.zip) | [zip](https://keryx-labs.com/Kimi-Linear-48B.zip) | [torrent](https://keryx-labs.com/Kimi-Linear-48B.zip.torrent) |
+| Model | Folder | Download |
+|-------|--------|----------|
+| Kev-4B | `Kev-4B` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Kev-4B.zip) |
+| GLiDE-9B | `GLiDE-9B-Q8_0` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/GLiDE-9B-Q8_0.zip) |
+| Gemma-4-26B-A4B | `Gemma-4-26B-A4B-IQ3_M` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Gemma-4-26B-A4B-IQ3_M.zip) |
+| Cerno-27B | `Cerno-27B` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Cerno-27B.zip) |
+| Inkling-2-Mini | `Inkling-2-Mini-Q6_K` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Inkling-2-Mini-Q6_K.zip) |
+| Qwen4-35B-A3B | `Qwen4-35B-A3B` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Qwen4-35B-A3B.zip) |
+| Ling-3.2-air | `Ling-3.2-air` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/Ling-3.2-air.zip) |
+| GLM-5.3-Flash | `GLM-5.3-Flash` | [zip](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/GLM-5.3-Flash.zip) |
+| DeepSeek-V4.1-Flash | `DeepSeek-V4.1-Flash-1214` | [model.gguf](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/DeepSeek-V4.1-Flash-1214/model.gguf) and [engram.gguf](https://huggingface.co/datasets/Keryx-Labs/models/resolve/main/DeepSeek-V4.1-Flash-1214/engram.gguf), both in the folder |
 
 A correct manual install looks like this — the miner writes the `.ok` marker itself once it has validated the file, so there is no need to create it:
 
 ```
 keryx-miner
 models/
-└── Qwen3.6-27B/
+└── Cerno-27B/
     └── model.gguf
 ```
 
