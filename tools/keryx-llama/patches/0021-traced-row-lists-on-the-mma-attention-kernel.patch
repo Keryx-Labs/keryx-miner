@@ -1,0 +1,15 @@
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -774,9 +774,9 @@
+         float logit_softcap = 0.0f;
+         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
+-        // the traced run keeps the f32 tile kernel
+-        if (ggml_cuda_q8c_enabled() && ggml_cuda_flash_attn_ext_tile_has_kv_rows(dst)) {
+-            return BEST_FATTN_KERNEL_TILE;
++        // the traced run takes the MMA kernel (f32 accumulators)
++        if (ggml_cuda_q8c_enabled()) {
++            return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+         }
+ 
+         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16

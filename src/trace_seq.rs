@@ -274,6 +274,34 @@ impl AttnDraw {
         Some(out)
     }
 
+    /// The captures of every leaf phase, none past `max`.
+    pub fn leaf_captures(&self, max: usize) -> Option<Vec<(u32, u32)>> {
+        if self.dsa.is_some() && self.keep.is_none() {
+            return None;
+        }
+        let depth = self.tree.depth() as usize;
+        let mut out = Vec::new();
+        let mut stack: Vec<Vec<u64>> = vec![Vec::new()];
+        while let Some(path) = stack.pop() {
+            if path.len() == depth {
+                out.extend(self.captures(&path)?);
+                if out.len() > max {
+                    return None;
+                }
+                continue;
+            }
+            let n = self.children(&path)?.len() as u64;
+            for i in 0..n {
+                let mut child = path.clone();
+                child.push(i);
+                stack.push(child);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
     /// The cache spans of the positions of the node of `path`: keys, then values (none for a
     /// latent cache).
     pub fn spans(&self, m: &TierManifest, n_pos: u64, path: &[u64]) -> Option<Vec<SpanPlan>> {
@@ -292,6 +320,24 @@ impl AttnDraw {
             let at = (self.t * g + qi) * 4;
             out.push(SpanPlan::new(layout.lse(self.slot, kv)?, n_pos * g * 4, at, at + 4)?);
         }
+        Some(out)
+    }
+
+    /// Spans covering the first phase whatever a sparse layer keeps: every cache row up to the
+    /// drawn position, and the head's mass.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let layout = chain::seq_layout(&m.chain?);
+        let a = &self.links;
+        let bb = (a.head_dim / 32 * 34) as u64;
+        let kv = if a.mla_rank > 0 { 0 } else { self.head };
+        let (hi, total) = ((self.t + 1) * bb, n_pos * bb);
+        let mut out = vec![SpanPlan::new(layout.kcache(self.slot, kv)?, total, 0, hi)?];
+        if a.mla_rank == 0 {
+            out.push(SpanPlan::new(layout.vcache(self.slot, kv)?, total, 0, hi)?);
+        }
+        let (g, qi) = if a.mla_rank > 0 { (a.n_head as u64, self.qh) } else { let g = (a.n_head / a.n_head_kv) as u64; (g, self.qh - kv * g) };
+        let at = (self.t * g + qi) * 4;
+        out.push(SpanPlan::new(layout.lse(self.slot, kv)?, n_pos * g * 4, at, at + 4)?);
         Some(out)
     }
 
@@ -556,10 +602,21 @@ pub fn draw_sel(m: &TierManifest, rec: &TraceRecord, seed: &Hash) -> Option<SelD
 }
 
 impl SelDraw {
-    /// Captures at the drawn position: the selection, the indexer query and head weights.
+    /// Captures at the drawn position: the selection, the indexer query and, unless the pools are
+    /// keyed by their mean, the head weights.
     pub fn head_captures(&self) -> Vec<(u32, u32)> {
         let x = &self.dsa;
-        self.t.map(|t| vec![(t as u32, self.sel_leaf), (t as u32, 2 * x.iq + 1), (t as u32, 2 * x.w + 1)]).unwrap_or_default()
+        let Some(t) = self.t else { return Vec::new() };
+        let mut out = vec![(t as u32, self.sel_leaf), (t as u32, 2 * x.iq + 1)];
+        if x.mean.is_none() {
+            out.push((t as u32, 2 * x.w + 1));
+        }
+        out
+    }
+
+    /// Leaves each pool member opens: its key, and its gate unless the pools are keyed by their mean.
+    fn member_leaves(&self) -> usize {
+        if self.dsa.mean.is_some() { 1 } else { 2 }
     }
 
     /// Members of the pools `seed` draws from the selection `sel`: key and gate captures.
@@ -568,7 +625,8 @@ impl SelDraw {
         let (_, pools) = chain::dsa_pools(x, t, sel)?;
         let kp = x.kpool as u64;
         let drawn = keryx_verifiable_inference::dsa::drawn_pools(seed, &pools, (t + 1) / kp);
-        Some(drawn.iter().flat_map(|&p| (0..kp).flat_map(move |j| [((p * kp + j) as u32, 2 * x.ik + 1), ((p * kp + j) as u32, 2 * x.ig + 1)])).collect())
+        let n = self.member_leaves();
+        Some(drawn.iter().flat_map(|&p| (0..kp).flat_map(move |j| [((p * kp + j) as u32, 2 * x.ik + 1), ((p * kp + j) as u32, 2 * x.ig + 1)].into_iter().take(n))).collect())
     }
 }
 
@@ -596,12 +654,27 @@ pub fn sel_opening(
     let members = d
         .member_captures(seed, sel)
         .ok_or("selection out of shape")?
-        .chunks_exact(2)
+        .chunks_exact(d.member_leaves())
         .map(|c| {
             let pos = c[0].0 as u64;
-            Ok(SelMember { pos_path: rec.pos_path(pos), k: leaf_bytes(rec, pos, c[0].1, cap(pos, c[0].1)?), g: leaf_bytes(rec, pos, c[1].1, cap(pos, c[1].1)?) })
+            let g = match c.get(1) {
+                Some(&(_, gl)) => leaf_bytes(rec, pos, gl, cap(pos, gl)?),
+                None => Default::default(),
+            };
+            Ok(SelMember { pos_path: rec.pos_path(pos), k: leaf_bytes(rec, pos, c[0].1, cap(pos, c[0].1)?), g })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if let Some(mean) = &x.mean {
+        return Ok(SelOpeningPoint {
+            entries: [x.iq, x.ik].iter().map(|&r| m.entry_opening(r as u64)).collect(),
+            norms: vec![norm(mean.q_norm, dk)?, norm(x.k_norm, dk)?],
+            pos_path: rec.pos_path(t),
+            sel: leaf_bytes(rec, t, d.sel_leaf, sel),
+            iq: leaf_bytes(rec, t, 2 * x.iq + 1, cap(t, 2 * x.iq + 1)?),
+            members,
+            ..root
+        });
+    }
     Ok(SelOpeningPoint {
         entries: [x.iq, x.ik, x.ig, x.w].iter().map(|&r| m.entry_opening(r as u64)).collect(),
         norms: vec![norm(x.k_norm, dk)?, norm(x.k_bias, dk)?, norm(x.ape, kp * dk)?],
@@ -731,6 +804,8 @@ pub fn recur_opening(
     }
     let p = d.anchor;
     let gw = if d.kda() { hd } else { 1 };
+    // merged products hold the gate after the inputs and the decay after the write strengths
+    let at = r.outputs().ok_or("recurrent output layout")?;
     let chunk_at = |leaf: u32, off: u64| leaf_chunk(rec, p, leaf, cap(p, leaf)?, 4 * off / C);
     let conv_entries = [r.conv_q, r.conv_k, r.conv_v];
     let mut weights = (0..3)
@@ -773,8 +848,8 @@ pub fn recur_opening(
         end_rows,
         taps,
         beta: chunk_at(2 * r.beta + 1, d.head).ok_or("beta chunk")?,
-        decay: chunk_at(2 * r.decay + 1, d.head * gw).ok_or("decay chunk")?,
-        gate: chunk_at(2 * r.gate + 1, d.head * hd).ok_or("gate chunk")?,
+        decay: chunk_at(2 * r.decay + 1, at.decay.0 + d.head * gw).ok_or("decay chunk")?,
+        gate: chunk_at(2 * r.gate + 1, at.gate.0 + d.head * hd).ok_or("gate chunk")?,
         out: leaf_bytes(rec, p, 2 * d.proj, cap(p, 2 * d.proj).ok_or("no output capture")?),
     })
 }

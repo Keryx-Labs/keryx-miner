@@ -14,11 +14,11 @@ pub const SEL_POINT: u32 = crate::decision::DECISION_POINT + 1;
 pub const SEL_DRAWS: usize = 5;
 /// Rounding flips the tolerance absorbs per pool: a value by one step, or a block scale by one
 /// half-precision step.
-const FLIPS: usize = 16;
+pub(crate) const FLIPS: usize = 16;
 /// Relative change of a block scale flip.
-const SCALE_REL: f64 = 1.0 / 1024.0;
+pub(crate) const SCALE_REL: f64 = 1.0 / 1024.0;
 /// Relative accumulation slack of the kernel.
-const ACC_REL: f64 = 1e-5;
+pub(crate) const ACC_REL: f64 = 1e-5;
 
 /// Positions of layer `layer` whose selection leaves out some visible pool, under `dsa`.
 pub fn eligible(ctx: &ChainCtx, resp: &ResponseCtx, layer: u64, dsa: &DsaLinks) -> std::ops::Range<u64> {
@@ -31,7 +31,7 @@ pub fn eligible(ctx: &ChainCtx, resp: &ResponseCtx, layer: u64, dsa: &DsaLinks) 
 }
 
 /// Values of a block-quantized Q8_0 row as the cache stores them, and the step of each value.
-fn q8_0_cache(v: &[f64]) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn q8_0_cache(v: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let (mut q, mut s) = (Vec::with_capacity(v.len()), Vec::with_capacity(v.len()));
     for b in v.chunks(32) {
         let amax = b.iter().fold(0f64, |m, x| m.max(x.abs()));
@@ -145,11 +145,11 @@ pub fn drawn_pools(seed: &Hash, pools: &[u64], n_pool: u64) -> Vec<u64> {
 }
 
 /// Position root of position `t` reached by `leaf` at index `index`.
-fn leaf_root(n_leaves: u64, index: u64, leaf: &LeafBytes) -> Result<Hash, Fail> {
+pub(crate) fn leaf_root(n_leaves: u64, index: u64, leaf: &LeafBytes) -> Result<Hash, Fail> {
     b3_fold(n_leaves, index, blake3::hash(&leaf.bytes).as_bytes(), &leaf.leaf_path).ok_or(Fail::Trace)
 }
 
-fn f32_leaf(b: &[u8], n: u64) -> Result<Vec<f32>, Fail> {
+pub(crate) fn f32_leaf(b: &[u8], n: u64) -> Result<Vec<f32>, Fail> {
     (b.len() as u64 == 4 * n).then(|| crate::chain::f32s(b)).ok_or(Fail::Shape)
 }
 
@@ -177,6 +177,9 @@ pub fn verify_sel_point(tier: &TierCtx, ctx: &ChainCtx, resp: &ResponseCtx, seed
         return Ok(());
     }
     let t = span.start + d[0] % (span.end - span.start);
+    if let Some(mean) = &dsa.mean {
+        return crate::qsa::verify_mean_sel(tier, ctx, resp, seed, op, t, &dsa, mean);
+    }
     let [eq, ek, eg, ew] = <[_; 4]>::try_from(op.entries.clone()).map_err(|_| Fail::Shape)?;
     let [iq, ik, ig, iw] = [(eq, dsa.iq), (ek, dsa.ik), (eg, dsa.ig), (ew, dsa.w)].map(|(e, rank)| open_entry(tier, &e, rank as u64));
     let (iq, ik, ig, iw) = (iq?, ik?, ig?, iw?);

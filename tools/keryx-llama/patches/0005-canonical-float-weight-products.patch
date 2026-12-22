@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 93cc93602..7862767ec 100644
+index c351ca1cfa5e5798cc9a66e7029ecc1e03c444b2..6761dd9112ec4b7da33674993f17d5545c935392 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1931,6 +1931,10 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+@@ -1939,6 +1939,10 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
      static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
  };
  
@@ -13,7 +13,7 @@ index 93cc93602..7862767ec 100644
  template<ggml_type compute_type>
  static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      using traits = batched_mul_mat_traits<compute_type>;
-@@ -2020,6 +2024,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2028,6 +2032,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          src1_ptr = src1_alloc.get();
      }
  
@@ -26,7 +26,7 @@ index 93cc93602..7862767ec 100644
      ggml_cuda_pool_alloc<cuda_t> dst_temp(ctx.pool());
      char * dst_ptr;
      size_t nbd2 = dst->nb[2];
-@@ -2035,7 +2045,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2043,7 +2053,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      const int cc = ggml_cuda_info().devices[ctx.device].cc;
      bool prefer_f32_output = false;
      if (compute_type == GGML_TYPE_F16) {
@@ -35,7 +35,7 @@ index 93cc93602..7862767ec 100644
      } else if (compute_type == GGML_TYPE_BF16) {
          prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
      }
-@@ -2143,6 +2153,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2151,6 +2161,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
          to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
      }
@@ -46,7 +46,7 @@ index 93cc93602..7862767ec 100644
  }
  
  static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-@@ -2247,6 +2261,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2255,6 +2269,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion.prec_src1 = ggml_prec_get_src(dst, 1);
      }
  
@@ -65,7 +65,7 @@ index 93cc93602..7862767ec 100644
      // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
      // Therefore, in such cases use cuBLAS.
 diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
-index 0f1079149..9bb405c9c 100644
+index 0f1079149bee8958c6f68e7c2a9f468beba8b334..9bb405c9c77e9fee344a83f6abd46b0b76aca50b 100644
 --- a/ggml/src/ggml-cuda/q8canon.cu
 +++ b/ggml/src/ggml-cuda/q8canon.cu
 @@ -967,6 +967,58 @@ extern "C" int ggml_cuda_q8c_read(int device, uint8_t * leaves, size_t leaves_ca
@@ -128,7 +128,7 @@ index 0f1079149..9bb405c9c 100644
  // and frees the capture buffer.
  static int q8c_take_captures(int device, uint8_t * const * outs, const size_t * caps, uint32_t * lens, uint32_t n) {
 diff --git a/ggml/src/ggml-cuda/q8canon.cuh b/ggml/src/ggml-cuda/q8canon.cuh
-index d138cbade..1b48e129a 100644
+index d138cbadeda668a7bfefabac162106106ef76c68..1b48e129aa468ecf175f66e0b74cd0d8ad19ac02 100644
 --- a/ggml/src/ggml-cuda/q8canon.cuh
 +++ b/ggml/src/ggml-cuda/q8canon.cuh
 @@ -48,6 +48,9 @@ extern "C" {

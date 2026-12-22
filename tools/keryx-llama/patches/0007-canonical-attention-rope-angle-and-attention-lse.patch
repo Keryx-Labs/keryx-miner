@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index c9f212fbe..b7a3d7770 100644
+index a25363b34114946cfc50b6e3e56f004666c9e86c..3d56b7541d24fee2fb771452ec694558507de672 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -8,6 +8,28 @@
@@ -31,7 +31,7 @@ index c9f212fbe..b7a3d7770 100644
  #define FATTN_KQ_STRIDE       256
  #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
  #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
-@@ -1578,6 +1600,11 @@ void launch_fattn(
+@@ -1596,6 +1618,11 @@ void launch_fattn(
          }
      }
  
@@ -43,7 +43,7 @@ index c9f212fbe..b7a3d7770 100644
      float scale         = 1.0f;
      float max_bias      = 0.0f;
      float logit_softcap = 0.0f;
-@@ -1674,5 +1701,9 @@ void launch_fattn(
+@@ -1692,5 +1719,9 @@ void launch_fattn(
          ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
              dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
      }
@@ -54,7 +54,7 @@ index c9f212fbe..b7a3d7770 100644
      CUDA_CHECK(cudaGetLastError());
  }
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 2b962552b..2173103a5 100644
+index 83eb95edabab2c866e555a3068203563a0562ea1..74a8847493bfd958dff9e689fd380f63a3b0e897 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -1,6 +1,10 @@
@@ -78,7 +78,7 @@ index 2b962552b..2173103a5 100644
      return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
  }
  
-@@ -1045,7 +1046,7 @@ static __global__ void flash_attn_tile(
+@@ -1070,7 +1071,7 @@ static __global__ void flash_attn_tile(
          }
  #endif // FAST_FP16_AVAILABLE
  
@@ -87,14 +87,14 @@ index 2b962552b..2173103a5 100644
              dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
          }
      }
-@@ -1288,3 +1289,5 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_F16);
+@@ -1324,3 +1325,5 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_F16);
  extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_F16, GGML_TYPE_F16);
  extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_F16, GGML_TYPE_F16);
  extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_F16, GGML_TYPE_F16);
 +
 +#pragma pop_macro("FAST_FP16_AVAILABLE")
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index b1afc3387..576e13232 100644
+index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..cf74119e4dd62ecac5773bad5512cbf06d2e4b65 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -1,4 +1,5 @@
@@ -103,8 +103,8 @@ index b1afc3387..576e13232 100644
  #include "fattn-common.cuh"
  #include "fattn-mma-f16.cuh"
  #include "fattn-tile.cuh"
-@@ -706,6 +707,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
-             BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+@@ -784,6 +785,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
      }
  
 +    // the traced run keeps the f32 tile kernel
@@ -116,7 +116,7 @@ index b1afc3387..576e13232 100644
      // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
      const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 diff --git a/ggml/src/ggml-cuda/q8seq.cu b/ggml/src/ggml-cuda/q8seq.cu
-index b087a8798..ca4ae29bd 100644
+index b087a8798209de3e950f991d56081fcc43ad0411..ca4ae29bdf185c6dab5af41de24fdaedd0d4081b 100644
 --- a/ggml/src/ggml-cuda/q8seq.cu
 +++ b/ggml/src/ggml-cuda/q8seq.cu
 @@ -15,6 +15,7 @@
@@ -267,7 +267,7 @@ index b087a8798..ca4ae29bd 100644
          return -2;
      }
 diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
-index 09891d01c..c3d5a1023 100644
+index 09891d01cd929ad4de5cf1bf50bf2c547be35257..c3d5a1023cf8993c67bf8461bdb1bc03fe161099 100644
 --- a/ggml/src/ggml-cuda/rope.cu
 +++ b/ggml/src/ggml-cuda/rope.cu
 @@ -21,11 +21,11 @@ static __device__ float rope_yarn_ramp(const float low, const float high, const

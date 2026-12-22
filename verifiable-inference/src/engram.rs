@@ -105,10 +105,17 @@ pub fn verify_engram_point(tier: &crate::verify::TierCtx, ctx: &crate::chain::Ch
         Chain::Layer(ll) if ll.layer as u64 == layer => ll,
         _ => return Err(Fail::Manifest),
     };
-    let (e, hc) = (ll.engram.ok_or(Fail::Manifest)?, ll.hc.ok_or(Fail::Manifest)?);
+    let e = ll.engram.ok_or(Fail::Manifest)?;
     if e.module as u64 != module {
         return Err(Fail::Manifest);
     }
+    if let Some(ple) = &e.ple {
+        return crate::ple::verify_ple_point(tier, ctx, resp, op, &ll, &e, ple, d);
+    }
+    if op.ple.is_some() {
+        return Err(Fail::Shape);
+    }
+    let hc = ll.hc.ok_or(Fail::Manifest)?;
     let out_leaf = crate::chain::engram_leaf(tier.n_products, nl, crate::chain::n_router(ctx), ctx.n_sel as u64, module);
     if e.out_leaf as u64 != out_leaf {
         return Err(Fail::Manifest);
@@ -338,7 +345,7 @@ mod tests {
     fn the_envelope_round_trips() {
         use crate::manifest::{Chain, LayerLinks, NONE, chain_bytes};
         let e = links(&[1, 2, 3], &[0; 64]);
-        let inner = LayerLinks { layer: 1, proj: 4, down: 9, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
+        let inner = LayerLinks { layer: 1, proj: 4, down: 9, post_attn: NONE, post_ffn: NONE, scale: NONE, moe: None, attn: None, recur: None, hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None };
         let c = Chain::Layer(LayerLinks { engram: Some(e), ..inner });
         let mut ent = vec![1u8, 0, b'x'];
         ent.extend_from_slice(&[0u8; 44]);

@@ -1,0 +1,423 @@
+--- a/ggml/src/ggml-cuda/q8canon.cuh
++++ b/ggml/src/ggml-cuda/q8canon.cuh
+@@ -53,9 +53,16 @@
+     int  ggml_cuda_q8c_read_range(int device, uint32_t first, uint32_t n, uint8_t * leaves, size_t leaves_cap,
+                                   uint32_t * ubatch, size_t ubatch_cap);
+     int  ggml_cuda_q8c_arm_capture(int device, uint32_t pos, uint32_t leaf_x, uint32_t leaf_y);
+-    // Up to 32 (position, leaf) captures of at most `slot_bytes` each; read back slot-strided.
++    // (position, leaf) captures of at most `slot_bytes` each; read back slot-strided.
+     int  ggml_cuda_q8c_arm_captures(int device, const uint32_t * pos, const uint32_t * leaf, uint32_t n,
+                                     uint32_t slot_bytes);
++    // (position, leaf) captures of at most `size[k]` bytes each; read back end to end.
++    int  ggml_cuda_q8c_arm_captures_sized(int device, const uint32_t * pos, const uint32_t * leaf,
++                                          const uint32_t * size, uint32_t n);
++    // Up to 16 ranges: leaf `leaf[r]` at every position of `[lo[r], hi[r])`, rows `size[r]` apart.
++    int  ggml_cuda_q8c_arm_ranges(int device, const uint32_t * leaf, const uint32_t * lo, const uint32_t * hi,
++                                  const uint32_t * size, uint32_t n);
++    int  ggml_cuda_q8c_read_ranges(int device, uint8_t * out, size_t out_cap, uint32_t * lens, size_t lens_cap);
+     int  ggml_cuda_q8c_read_captures(int device, uint8_t * out, size_t out_cap, uint32_t * lens, uint32_t n);
+     int  ggml_cuda_q8c_read(int device, uint8_t * leaves, size_t leaves_cap, uint32_t * ubatch, size_t ubatch_cap,
+                             uint32_t * n_pos);
+--- a/ggml/src/ggml-cuda/q8canon.cu
++++ b/ggml/src/ggml-cuda/q8canon.cu
+@@ -27,7 +27,7 @@
+ #define Q8C_MAX_SCHUNKS  262144
+ #define Q8C_CAP_BYTES    (1u << 22)
+ #define Q8C_MAX_DEVICES  16
+-#define Q8C_MAX_CAPS     128
++#define Q8C_MAX_CAPS     65536u
+ #define Q8C_NONE         0xFFFFFFFFu
+ 
+ #define B3_CHUNK_START 1u
+@@ -46,11 +46,21 @@
+ __device__ uint32_t (*q8c_leaves)[8] = nullptr;
+ __device__ uint32_t * q8c_ubatch   = nullptr;
+ __device__ uint32_t   q8c_cap_n    = 0;
+-__device__ uint32_t   q8c_cap_slot = 0;
+-__device__ uint32_t   q8c_cap_pos[Q8C_MAX_CAPS];
+-__device__ uint32_t   q8c_cap_leaf[Q8C_MAX_CAPS];
+-__device__ uint32_t   q8c_cap_len[Q8C_MAX_CAPS];
++// armed captures sorted by position; size, length and offset are by caller index
++__device__ uint32_t * q8c_cap_pos  = nullptr;
++__device__ uint32_t * q8c_cap_leaf = nullptr;
++__device__ uint32_t * q8c_cap_idx  = nullptr;
++__device__ uint32_t * q8c_cap_size = nullptr;
++__device__ uint32_t * q8c_cap_len  = nullptr;
++__device__ uint64_t * q8c_cap_off  = nullptr;
+ __device__ uint8_t *  q8c_cap_buf  = nullptr;
++// range captures: leaf, lo, hi, row bytes and first row of each range; rows laid out end to end
++#define Q8C_MAX_RANGES   16
++__device__ uint32_t   q8c_rng_n    = 0;
++__device__ uint32_t   q8c_rng[Q8C_MAX_RANGES][5];
++__device__ uint64_t   q8c_rng_off[Q8C_MAX_RANGES];
++__device__ uint32_t * q8c_rng_lens = nullptr;
++__device__ uint8_t *  q8c_rng_buf  = nullptr;
+ __device__ uint32_t   q8c_cvs[Q8C_MAX_SCHUNKS][8];
+ 
+ static __device__ __forceinline__ uint32_t q8c_rotr(uint32_t x, int n) {
+@@ -244,13 +254,24 @@
+ 
+ template <typename Cursor>
+ static __device__ void q8c_capture(uint32_t pos, int leaf_a, int leaf_b, const Cursor & cur, uint32_t row_bytes) {
+-    for (uint32_t k = 0; k < q8c_cap_n; ++k) {
+-        const uint32_t l = q8c_cap_leaf[k];
++    const uint32_t n = q8c_cap_n;
++    uint32_t lo = 0, hi = n;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo)/2;
++        if (q8c_cap_pos[mid] < pos) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    for (uint32_t s = lo; s < n && q8c_cap_pos[s] == pos; ++s) {
++        const uint32_t l = q8c_cap_leaf[s];
+         const bool hit = (leaf_a >= 0 && (uint32_t) leaf_a == l) || (leaf_b >= 0 && (uint32_t) leaf_b == l);
+-        if (q8c_cap_pos[k] != pos || !hit || row_bytes > q8c_cap_slot) {
++        const uint32_t k = q8c_cap_idx[s];
++        if (!hit || row_bytes > q8c_cap_size[k]) {
+             continue;
+         }
+-        uint32_t * dst = (uint32_t *) (q8c_cap_buf + (uint64_t) k*q8c_cap_slot);
++        uint32_t * dst = (uint32_t *) (q8c_cap_buf + q8c_cap_off[k]);
+         for (uint32_t i = threadIdx.x; i < row_bytes / 4; i += blockDim.x) {
+             dst[i] = cur.word(4*i);
+         }
+@@ -258,6 +279,22 @@
+             q8c_cap_len[k] = row_bytes;
+         }
+     }
++    const uint32_t nr = q8c_rng_n;
++    for (uint32_t r = 0; r < nr; ++r) {
++        const uint32_t l = q8c_rng[r][0];
++        const bool hit = (leaf_a >= 0 && (uint32_t) leaf_a == l) || (leaf_b >= 0 && (uint32_t) leaf_b == l);
++        if (!hit || pos < q8c_rng[r][1] || pos >= q8c_rng[r][2] || row_bytes > q8c_rng[r][3]) {
++            continue;
++        }
++        const uint64_t row = pos - q8c_rng[r][1];
++        uint32_t * dst = (uint32_t *) (q8c_rng_buf + q8c_rng_off[r] + row*q8c_rng[r][3]);
++        for (uint32_t i = threadIdx.x; i < row_bytes / 4; i += blockDim.x) {
++            dst[i] = cur.word(4*i);
++        }
++        if (threadIdx.x == 0) {
++            q8c_rng_lens[q8c_rng[r][4] + row] = row_bytes;
++        }
++    }
+ }
+ 
+ // One block per row: BLAKE3 of the row, written to its canonical leaf (or leaves).
+@@ -448,7 +485,14 @@
+     uint8_t * cap_buf   = nullptr;
+     size_t    cap_bytes = 0;
+     uint32_t  cap_n     = 0;
+-    uint32_t  cap_slot  = 0;
++    uint8_t * cap_meta  = nullptr;
++    std::vector<uint64_t> cap_off;
++    std::vector<uint32_t> cap_size;
++    uint8_t * rng_buf   = nullptr;
++    uint32_t * rng_lens = nullptr;
++    uint32_t  rng_n     = 0;
++    uint64_t  rng_bytes = 0;
++    uint32_t  rng_rows  = 0;
+     std::unordered_map<const void *, q8c_graph> graphs;
+     q8c_graph * cur = nullptr;
+     uint64_t    off = 0;
+@@ -721,6 +765,15 @@
+     if (s.cap_buf) {
+         cudaFree(s.cap_buf);
+     }
++    if (s.cap_meta) {
++        cudaFree(s.cap_meta);
++    }
++    if (s.rng_buf) {
++        cudaFree(s.rng_buf);
++    }
++    if (s.rng_lens) {
++        cudaFree(s.rng_lens);
++    }
+     if (s.sel_buf) {
+         cudaFree(s.sel_buf);
+         s.sel_buf = nullptr;
+@@ -745,6 +798,7 @@
+     if (cudaMemcpyToSymbol(q8c_leaves, &d_leaves, sizeof(d_leaves)) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_ubatch, &d_ubatch, sizeof(d_ubatch)) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_cap_n, &zero, 4) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_n, &zero, 4) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_nl, &s.nl, 4) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_max_pos, &s.max_pos, 4) != cudaSuccess) {
+         return -3;
+@@ -1279,31 +1333,55 @@
+     s.cap_n = 0;
+     if (cudaMemcpyToSymbol(q8c_pos_base, &zero, 4) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_overflow, &zero, 4) != cudaSuccess ||
+-        cudaMemcpyToSymbol(q8c_cap_n, &zero, 4) != cudaSuccess) {
++        cudaMemcpyToSymbol(q8c_cap_n, &zero, 4) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_n, &zero, 4) != cudaSuccess) {
+         return -3;
+     }
+     return 0;
+ }
+ 
+-extern "C" int ggml_cuda_q8c_arm_captures(int device, const uint32_t * pos, const uint32_t * leaf, uint32_t n,
+-                                          uint32_t slot_bytes) {
+-    if (device < 0 || device >= Q8C_MAX_DEVICES || !q8c_devs[device].on || !pos || !leaf || n == 0 ||
+-        n > Q8C_MAX_CAPS || slot_bytes == 0 || slot_bytes > Q8C_CAP_BYTES || slot_bytes % 4 != 0) {
++// Arms `n` captures: leaf `leaf[k]` at position `pos[k]`, at most `size[k]` bytes, laid out end to end
++// in caller order.
++extern "C" int ggml_cuda_q8c_arm_captures_sized(int device, const uint32_t * pos, const uint32_t * leaf,
++                                                const uint32_t * size, uint32_t n) {
++    if (device < 0 || device >= Q8C_MAX_DEVICES || !q8c_devs[device].on || !pos || !leaf || !size || n == 0 ||
++        n > Q8C_MAX_CAPS) {
+         return -1;
+     }
++    std::vector<uint64_t> off(n);
++    uint64_t need = 0;
++    for (uint32_t k = 0; k < n; ++k) {
++        if (size[k] == 0 || size[k] > Q8C_CAP_BYTES || size[k] % 4 != 0) {
++            return -1;
++        }
++        off[k] = need;
++        need += size[k];
++    }
++    std::vector<uint32_t> order(n);
++    for (uint32_t k = 0; k < n; ++k) {
++        order[k] = k;
++    }
++    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return pos[a] < pos[b]; });
++    std::vector<uint32_t> meta((size_t) 6*n, 0);
++    for (uint32_t s = 0; s < n; ++s) {
++        meta[s]       = pos[order[s]];
++        meta[n + s]   = leaf[order[s]];
++        meta[2*n + s] = order[s];
++    }
++    for (uint32_t k = 0; k < n; ++k) {
++        meta[3*n + k] = size[k];
++    }
+     q8c_scoped_device sd(device);
+     if (!sd.ok) {
+         return -2;
+     }
+     q8c_dev & s = q8c_devs[device];
+     const uint32_t zero = 0;
+-    const uint32_t lens[Q8C_MAX_CAPS] = {};
+     cudaDeviceSynchronize();
+     s.cap_n = 0;
+     if (cudaMemcpyToSymbol(q8c_cap_n, &zero, 4) != cudaSuccess) {
+         return -3;
+     }
+-    const size_t need = (size_t) n*slot_bytes;
+     if (s.cap_bytes < need) {
+         if (s.cap_buf) {
+             cudaFree(s.cap_buf);
+@@ -1316,19 +1394,146 @@
+         }
+         s.cap_bytes = need;
+     }
+-    if (cudaMemcpyToSymbol(q8c_cap_buf, &s.cap_buf, sizeof(s.cap_buf)) != cudaSuccess ||
+-        cudaMemcpyToSymbol(q8c_cap_slot, &slot_bytes, 4) != cudaSuccess ||
+-        cudaMemcpyToSymbol(q8c_cap_pos, pos, (size_t) n*4) != cudaSuccess ||
+-        cudaMemcpyToSymbol(q8c_cap_leaf, leaf, (size_t) n*4) != cudaSuccess ||
+-        cudaMemcpyToSymbol(q8c_cap_len, lens, sizeof(lens)) != cudaSuccess ||
++    if (s.cap_meta) {
++        cudaFree(s.cap_meta);
++        s.cap_meta = nullptr;
++    }
++    // u64 offsets first (aligned whatever n), then u32 pos, leaf, idx, size, len
++    if (cudaMalloc((void **) &s.cap_meta, (size_t) n*(8 + 5*4)) != cudaSuccess) {
++        s.cap_meta = nullptr;
++        return -3;
++    }
++    uint64_t * d_off = (uint64_t *) s.cap_meta;
++    uint32_t * d_u32 = (uint32_t *) (s.cap_meta + (size_t) n*8);
++    uint32_t * d_pos  = d_u32;
++    uint32_t * d_leaf = d_u32 + n;
++    uint32_t * d_idx  = d_u32 + 2*(size_t) n;
++    uint32_t * d_size = d_u32 + 3*(size_t) n;
++    uint32_t * d_len  = d_u32 + 4*(size_t) n;
++    if (cudaMemcpy(d_u32, meta.data(), (size_t) n*5*4, cudaMemcpyHostToDevice) != cudaSuccess ||
++        cudaMemcpy(d_off, off.data(), (size_t) n*8, cudaMemcpyHostToDevice) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_buf, &s.cap_buf, sizeof(s.cap_buf)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_pos, &d_pos, sizeof(d_pos)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_leaf, &d_leaf, sizeof(d_leaf)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_idx, &d_idx, sizeof(d_idx)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_size, &d_size, sizeof(d_size)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_len, &d_len, sizeof(d_len)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_cap_off, &d_off, sizeof(d_off)) != cudaSuccess ||
+         cudaMemcpyToSymbol(q8c_cap_n, &n, 4) != cudaSuccess) {
+         return -3;
+     }
+     s.cap_n    = n;
+-    s.cap_slot = slot_bytes;
++    s.cap_off  = std::move(off);
++    s.cap_size.assign(size, size + n);
+     return 0;
+ }
+ 
++extern "C" int ggml_cuda_q8c_arm_captures(int device, const uint32_t * pos, const uint32_t * leaf, uint32_t n,
++                                          uint32_t slot_bytes) {
++    if (n == 0 || n > Q8C_MAX_CAPS) {
++        return -1;
++    }
++    const std::vector<uint32_t> size(n, slot_bytes);
++    return ggml_cuda_q8c_arm_captures_sized(device, pos, leaf, size.data(), n);
++}
++
++static void q8c_free_ranges(q8c_dev & s) {
++    const uint32_t zero = 0;
++    cudaMemcpyToSymbol(q8c_rng_n, &zero, 4);
++    if (s.rng_buf) {
++        cudaFree(s.rng_buf);
++    }
++    if (s.rng_lens) {
++        cudaFree(s.rng_lens);
++    }
++    s.rng_buf   = nullptr;
++    s.rng_lens  = nullptr;
++    s.rng_n     = 0;
++    s.rng_bytes = 0;
++    s.rng_rows  = 0;
++}
++
++// Arms `n` range captures: leaf `leaf[r]` at every position of `[lo[r], hi[r])`, at most `size[r]`
++// bytes a row, ranges end to end and rows `size[r]` apart.
++extern "C" int ggml_cuda_q8c_arm_ranges(int device, const uint32_t * leaf, const uint32_t * lo, const uint32_t * hi,
++                                        const uint32_t * size, uint32_t n) {
++    if (device < 0 || device >= Q8C_MAX_DEVICES || !q8c_devs[device].on || !leaf || !lo || !hi || !size || n == 0 ||
++        n > Q8C_MAX_RANGES) {
++        return -1;
++    }
++    uint32_t meta[Q8C_MAX_RANGES][5] = {};
++    uint64_t off[Q8C_MAX_RANGES]     = {};
++    uint64_t bytes = 0;
++    uint64_t rows  = 0;
++    for (uint32_t r = 0; r < n; ++r) {
++        if (lo[r] >= hi[r] || size[r] == 0 || size[r] > Q8C_CAP_BYTES || size[r] % 4 != 0) {
++            return -1;
++        }
++        meta[r][0] = leaf[r];
++        meta[r][1] = lo[r];
++        meta[r][2] = hi[r];
++        meta[r][3] = size[r];
++        meta[r][4] = (uint32_t) rows;
++        off[r]     = bytes;
++        rows  += hi[r] - lo[r];
++        bytes += (uint64_t) (hi[r] - lo[r])*size[r];
++        if (rows > 0xFFFFFFFFull) {
++            return -1;
++        }
++    }
++    q8c_scoped_device sd(device);
++    if (!sd.ok) {
++        return -2;
++    }
++    q8c_dev & s = q8c_devs[device];
++    cudaDeviceSynchronize();
++    q8c_free_ranges(s);
++    if (cudaMalloc((void **) &s.rng_buf, bytes) != cudaSuccess) {
++        s.rng_buf = nullptr;
++        return -3;
++    }
++    if (cudaMalloc((void **) &s.rng_lens, rows*4) != cudaSuccess || cudaMemset(s.rng_lens, 0, rows*4) != cudaSuccess) {
++        q8c_free_ranges(s);
++        return -3;
++    }
++    if (cudaMemcpyToSymbol(q8c_rng, meta, sizeof(meta)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_off, off, sizeof(off)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_buf, &s.rng_buf, sizeof(s.rng_buf)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_lens, &s.rng_lens, sizeof(s.rng_lens)) != cudaSuccess ||
++        cudaMemcpyToSymbol(q8c_rng_n, &n, 4) != cudaSuccess) {
++        q8c_free_ranges(s);
++        return -3;
++    }
++    s.rng_n     = n;
++    s.rng_bytes = bytes;
++    s.rng_rows  = (uint32_t) rows;
++    return 0;
++}
++
++// Copies the armed ranges into `out` and their row lengths into `lens`, then disarms them.
++extern "C" int ggml_cuda_q8c_read_ranges(int device, uint8_t * out, size_t out_cap, uint32_t * lens, size_t lens_cap) {
++    if (device < 0 || device >= Q8C_MAX_DEVICES || !q8c_devs[device].on || !out || !lens) {
++        return -1;
++    }
++    q8c_scoped_device sd(device);
++    if (!sd.ok) {
++        return -2;
++    }
++    q8c_dev & s = q8c_devs[device];
++    cudaDeviceSynchronize();
++    int rc = 0;
++    if (s.rng_n == 0) {
++        rc = -1;
++    } else if (out_cap < s.rng_bytes || lens_cap < s.rng_rows) {
++        rc = -6;
++    } else if (cudaMemcpy(out, s.rng_buf, s.rng_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
++               cudaMemcpy(lens, s.rng_lens, (size_t) s.rng_rows*4, cudaMemcpyDeviceToHost) != cudaSuccess) {
++        rc = -3;
++    }
++    q8c_free_ranges(s);
++    return rc;
++}
++
+ extern "C" int ggml_cuda_q8c_arm_capture(int device, uint32_t pos, uint32_t leaf_x, uint32_t leaf_y) {
+     const uint32_t p[2] = { pos, pos }, l[2] = { leaf_x, leaf_y };
+     return ggml_cuda_q8c_arm_captures(device, p, l, 2, Q8C_CAP_BYTES);
+@@ -1432,8 +1637,8 @@
+         return -1;
+     }
+     cudaDeviceSynchronize();
+-    uint32_t got[Q8C_MAX_CAPS] = {};
+-    if (cudaMemcpyFromSymbol(got, q8c_cap_len, (size_t) n*4) != cudaSuccess) {
++    std::vector<uint32_t> got(n, 0);
++    if (!s.cap_meta || cudaMemcpy(got.data(), s.cap_meta + (size_t) n*8 + (size_t) n*4*4, (size_t) n*4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+         return -3;
+     }
+     int rc = 0;
+@@ -1446,7 +1651,7 @@
+         }
+     }
+     for (uint32_t k = 0; rc == 0 && k < n; ++k) {
+-        if (cudaMemcpy(outs[k], s.cap_buf + (size_t) k*s.cap_slot, got[k], cudaMemcpyDeviceToHost) != cudaSuccess) {
++        if (cudaMemcpy(outs[k], s.cap_buf + s.cap_off[k], got[k], cudaMemcpyDeviceToHost) != cudaSuccess) {
+             rc = -3;
+         }
+     }
+@@ -1458,6 +1663,12 @@
+     }
+     s.cap_buf   = nullptr;
+     s.cap_bytes = 0;
++    if (s.cap_meta) {
++        cudaFree(s.cap_meta);
++    }
++    s.cap_meta = nullptr;
++    s.cap_off.clear();
++    s.cap_size.clear();
+     return rc;
+ }
+ 
+@@ -1465,15 +1676,18 @@
+     if (!out || !lens || n == 0 || n > Q8C_MAX_CAPS || device < 0 || device >= Q8C_MAX_DEVICES) {
+         return -1;
+     }
+-    const size_t slot = q8c_devs[device].cap_slot;
+-    uint8_t * outs[Q8C_MAX_CAPS];
+-    size_t    caps[Q8C_MAX_CAPS];
++    const q8c_dev & s = q8c_devs[device];
++    if (n != s.cap_n || s.cap_off.size() != n || s.cap_size.size() != n) {
++        return -1;
++    }
++    std::vector<uint8_t *> outs(n);
++    std::vector<size_t>    caps(n);
+     for (uint32_t k = 0; k < n; ++k) {
+-        const size_t off = (size_t) k*slot;
++        const size_t off = s.cap_off[k];
+         outs[k] = off < out_cap ? out + off : nullptr;
+-        caps[k] = off < out_cap ? std::min(slot, out_cap - off) : 0;
++        caps[k] = off < out_cap ? std::min((size_t) s.cap_size[k], out_cap - off) : 0;
+     }
+-    return q8c_take_captures(device, outs, caps, lens, n);
++    return q8c_take_captures(device, outs.data(), caps.data(), lens, n);
+ }
+ 
+ extern "C" int ggml_cuda_q8c_read_capture(int device, uint8_t * x, size_t x_cap, uint8_t * y, size_t y_cap,

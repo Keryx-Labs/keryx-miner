@@ -1,5 +1,5 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 18ce769ad..29565b751 100644
+index 99963d72eafcd9ae2a98d0de02138fada01c48c1..a29eeb8833349e3c5c0bf241e0799d5eb44074d6 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -78,7 +78,8 @@ static ggml_backend_buffer_t keryx_canonical_alloc(llama_model_loader & ml, ggml

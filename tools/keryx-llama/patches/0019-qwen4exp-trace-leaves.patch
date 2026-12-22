@@ -1,0 +1,308 @@
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 74a8847493bfd958dff9e689fd380f63a3b0e897..66640e70bd69e4041002ed748861ece7a7536572 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -388,7 +388,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
++    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool use_kv_rows, typename T_vec_dot, typename T_K>
+ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+         T_vec_dot   * const Q_tmp,
+         const T_K   * const __restrict__ K_h2,
+@@ -407,7 +407,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
+ 
+     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
+-    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
++    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse || use_kv_rows, false, T_K, T_vec_dot>
+         (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+     __syncthreads();
+ 
+@@ -465,7 +465,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+ 
+ // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
+-    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
++    bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool use_kv_rows, typename T_vec_dot, typename T_KQ, typename T_acc, typename T_K, typename T_V>
+ static __device__ __forceinline__ void flash_attn_tile_iter(
+         T_vec_dot * const Q_tmp,
+         const T_K * const __restrict__ K_h2,
+@@ -518,12 +518,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+     constexpr int nbatch_K_last = DKQ % nbatch_K;
+ #pragma unroll
+     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>(
+             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+     }
+     if (nbatch_K_last > 0) {
+         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>(
+             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+     }
+ 
+@@ -634,7 +634,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+-        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
++        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse || use_kv_rows, false, T_V, T_vec_dot>
+             (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
+         __syncthreads();
+ 
+@@ -900,14 +900,14 @@ static __global__ void flash_attn_tile(
+         int k_VKQ_0 = blockIdx.y*nbatch_fa;
+         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
+             constexpr bool oob_check = false;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+             k_VKQ_0 += gridDim.y*nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+         }
+@@ -915,7 +915,7 @@ static __global__ void flash_attn_tile(
+         // Branch without out-of-bounds checks.
+         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+             constexpr bool oob_check = false;
+-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
++            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+         }
+@@ -1193,6 +1193,21 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+     GGML_ABORT("fatal error");
+ }
+ 
++// Row lists without a bias: head size 256 with groups of eight query heads.
++static bool ggml_cuda_flash_attn_ext_tile_has_kv_rows(const ggml_tensor * dst) {
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * kv_rows = dst->src[5];
++    float max_bias, logit_softcap;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    return kv_rows && mask && mask->ne[2] == 1 && max_bias == 0.0f && logit_softcap == 0.0f &&
++        !ggml_flash_attn_ext_has_bias(dst) && Q->ne[0] == 256 && V->ne[0] == 256 &&
++        (Q->ne[2] / K->ne[2]) % 8 == 0 && kv_rows->ne[0] % FATTN_KQ_STRIDE == 0;
++}
++
+ template <int DKQ, int DV, bool use_logit_softcap, ggml_type type_K, ggml_type type_V>
+ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * KQV  = dst;
+@@ -1224,6 +1239,14 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++    if constexpr (DKQ == 256 && DV == 256 && !use_logit_softcap) {
++        if (dst->src[5]) {
++            GGML_ASSERT(ggml_cuda_flash_attn_ext_tile_has_kv_rows(dst));
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, type_K, type_V, false, true>(ctx, dst);
++            return;
++        }
++    }
++
+     if constexpr (DKQ == 320) {
+         // This branch is only used for Mistral Small 4 which has a GQA ratio of 32.
+         // On AMD, simply use that GQA ratio with 32 columns / block since we always have enough SRAM.
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index cf74119e4dd62ecac5773bad5512cbf06d2e4b65..da551fa174a86d23bbb9c79c49cdf0c5ca761f38 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -774,6 +774,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         float logit_softcap = 0.0f;
+         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
++        // the traced run keeps the f32 tile kernel
++        if (ggml_cuda_q8c_enabled() && ggml_cuda_flash_attn_ext_tile_has_kv_rows(dst)) {
++            return BEST_FATTN_KERNEL_TILE;
++        }
++
+         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+diff --git a/ggml/src/ggml-cuda/q8canon.cu b/ggml/src/ggml-cuda/q8canon.cu
+index 5108e2960682ed0a9040644840fbef1bab0ddfeb..914f7c6e38a075c79ea4b5d7beea8f1ec879bc9c 100644
+--- a/ggml/src/ggml-cuda/q8canon.cu
++++ b/ggml/src/ggml-cuda/q8canon.cu
+@@ -21,6 +21,9 @@
+ #define Q8C_REL_FIELDS   16
+ // u32 fields of a split FFN descriptor (verifiable-inference SPLIT_FFN_FIELDS)
+ #define Q8C_SPLIT_FIELDS 3
++#define Q8C_HCG_FIELDS   7
++#define Q8C_QSA_FIELDS   11
++#define Q8C_PLE_FIELDS   8
+ #define Q8C_MAX_SCHUNKS  262144
+ #define Q8C_CAP_BYTES    (1u << 22)
+ #define Q8C_MAX_DEVICES  16
+@@ -431,6 +434,8 @@ struct q8c_dev {
+     // N-gram lookup module of each layer, -1 elsewhere; their stream leaves follow the selection leaves.
+     std::vector<int>      engram_of_layer;
+     uint32_t n_engram   = 0;
++    int gate_layer      = -1;
++    int gate_leaf       = -1;
+     // Layers carry hyper-connection streams: residual rows hold every stream of a token.
+     bool      hc        = false;
+     uint8_t * sel_buf   = nullptr;
+@@ -500,6 +505,8 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+     bool loop = false;
+     bool split = false;
+     bool hc = false;
++    uint32_t gate_leaf = Q8C_NONE;
++    int gate_of_layer = -1;
+     size_t o = 16;
+     for (uint32_t i = 0; i < n_entries; ++i) {
+         if (o + 2 > len) {
+@@ -557,7 +564,24 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+                 engram = (int) n_engram++;
+                 o += 1 + 112 + 8*(size_t) n_gram + 8*(size_t) ((n_gram - 1)*n_head);
+             }
+-            if (o < len && b[o] == 18) {
++            // n-gram injection with stream gates: eight fields, then an n-gram header and its tables
++            if (o + 1 + 4*Q8C_PLE_FIELDS + 112 <= len && b[o] == 25) {
++                uint32_t n_gram, n_head;
++                const size_t h = o + 1 + 4*Q8C_PLE_FIELDS;
++                memcpy(&n_gram, &b[h + 12], 4);
++                memcpy(&n_head, &b[h + 16], 4);
++                if (engram >= 0 || gate_leaf != Q8C_NONE || n_gram < 2 || n_gram > 8 || n_head == 0 || (n_gram - 1)*n_head > 64) {
++                    return false;
++                }
++                memcpy(&gate_leaf, &b[o + 1 + 4*(Q8C_PLE_FIELDS - 1)], 4);
++                gate_of_layer = (int) n_layers;
++                engram = (int) n_engram++;
++                o = h + 112 + 8*(size_t) n_gram + 8*(size_t) ((n_gram - 1)*n_head);
++            }
++            if (o + 1 + 4*Q8C_HCG_FIELDS <= len && b[o] == 23) {
++                o += 1 + 4*Q8C_HCG_FIELDS;
++                hc = true;
++            } else if (o < len && b[o] == 18) {
+                 o += 1 + 4*19;
+                 hc = true;
+             } else if (o < len && b[o] == 14) {
+@@ -593,6 +617,12 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+                 memcpy(&top, &b[o + 1 + 8], 4);
+                 sel = (int) v;
+                 o += 1 + 4*12;
++            } else if (!comp && o + 1 + 4*Q8C_QSA_FIELDS <= len && b[o] == 24) {
++                uint32_t v;
++                memcpy(&v, &b[o + 1], 4);
++                memcpy(&top, &b[o + 1 + 8], 4);
++                sel = (int) v;
++                o += 1 + 4*Q8C_QSA_FIELDS;
+             }
+             if (o >= len) {
+                 return false;
+@@ -656,6 +686,15 @@ static bool q8c_load_manifest(q8c_dev & s, const uint8_t * b, size_t len) {
+         }
+         n_sel = comp_sel;
+     }
++    // the stream gates of the n-gram layer follow the selections
++    if (gate_leaf != Q8C_NONE) {
++        if (gate_leaf != n_sel || !hc) {
++            return false;
++        }
++        n_sel++;
++        s.gate_layer = gate_of_layer;
++        s.gate_leaf  = (int) gate_leaf;
++    }
+     s.sel_of_layer = sel_of_layer;
+     s.sel_top    = sel_top;
+     s.n_sel      = n_sel;
+@@ -922,7 +961,7 @@ static int q8c_resid_leaf(const q8c_dev & s, const char * name) {
+     const size_t n = (size_t) (dash - name);
+     auto is = [&](const char * k) { return strlen(k) == n && strncmp(name, k, n) == 0; };
+     const int base = (int) (2*s.n_products + per*il);
+-    if (is("l_out")) {
++    if (is("l_out") || (s.hc && is("l_last"))) {
+         return base + (int) per - 1;
+     }
+     if (s.hc) {
+@@ -932,6 +971,9 @@ static int q8c_resid_leaf(const q8c_dev & s, const char * name) {
+         if (is("engram_out") && il < s.engram_of_layer.size() && s.engram_of_layer[il] >= 0) {
+             return after + (int) s.n_router + (int) s.n_sel + s.engram_of_layer[il];
+         }
++        if (is("ple_gate") && (int) il == s.gate_layer) {
++            return after + (int) s.n_router + s.gate_leaf;
++        }
+         return s.n_router > 0 && is("ffn_moe_logits") ? after + (int) il : -1;
+     }
+     if (s.ple && is("pe_in")) {
+@@ -995,7 +1037,8 @@ bool ggml_cuda_q8c_resid(const ggml_tensor * node, cudaStream_t stream) {
+     int64_t nrows = ggml_nrows(node);
+     int64_t row_bytes = node->ne[0]*sizeof(float);
+     const int engram0 = (int) (2*s->n_products + 2*s->n_layers + s->n_router + s->n_sel);
+-    if (s->hc && (leaf < (int) (2*s->n_products + 2*s->n_layers) || (leaf >= engram0 && leaf < engram0 + (int) s->n_engram))) {
++    const int gate0 = s->gate_layer >= 0 ? engram0 - (int) s->n_sel + s->gate_leaf : -1;
++    if (s->hc && (leaf < (int) (2*s->n_products + 2*s->n_layers) || leaf == gate0 || (leaf >= engram0 && leaf < engram0 + (int) s->n_engram))) {
+         nrows = node->ne[2]*node->ne[3];
+         row_bytes = node->ne[0]*node->ne[1]*(int64_t) sizeof(float);
+     }
+diff --git a/ggml/src/ggml-cuda/q8seq.cu b/ggml/src/ggml-cuda/q8seq.cu
+index f4bd9070251b95d78e98b787a738467ffe97cb1d..6c2f083d11319d2a2b73fc43595a152e765fbd46 100644
+--- a/ggml/src/ggml-cuda/q8seq.cu
++++ b/ggml/src/ggml-cuda/q8seq.cu
+@@ -627,6 +627,15 @@ static void qs_lse(qs_dev & s, const ggml_tensor * node, cudaStream_t stream) {
+         return;
+     }
+     const qs_layer & L = s.layer[il];
++    // row-list attention pads the queries to whole groups
++    if (node->src[5]) {
++        if (s.ub_tokens == 0 || s.ub_tokens > s.lse_tokens) {
++            s.overflow = true;
++            s.lse_layer = -1;
++            return;
++        }
++        s.lse_tokens = s.ub_tokens;
++    }
+     const uint32_t g = s.lse_heads / L.heads, n = s.lse_heads*s.lse_tokens;
+     qs_lse_gather<<<(n + 255)/256, 256, 0, stream>>>(s.lse, s.lse_heads, s.lse_tokens, g, (float *) s.scratch);
+     const uint32_t len = s.lse_tokens*g*sizeof(float);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1c21d30..6a197b9 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -518,6 +518,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         if (hparams.is_ple(il)) {
+             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
++            cb(res_hc, "engram_out", il);
+         }
+ 
+         hc_mix attn_mix = build_hc_mix(res_hc,
+@@ -548,6 +549,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         }
+ 
+         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++        cb(res_hc, "hc_attn_post", il);
+ 
+         hc_mix ffn_mix = build_hc_mix(res_hc,
+                 model.layers[il].hc_ffn_norm,
+@@ -963,7 +965,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
++    cb(top_k, "indexer_top_k_raw", il);
+ 
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+@@ -1634,7 +1636,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+         ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+         ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+         ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+-        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
++        ggml_tensor * y = ggml_mul_mat(ctx0, w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32), x);
+         y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+         conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+     }

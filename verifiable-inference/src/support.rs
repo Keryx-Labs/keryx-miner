@@ -68,6 +68,18 @@ fn attn_layer<'a>(
     if hd == 0 || !hd.is_multiple_of(32) {
         return Err("head dim".into());
     }
+    if let Some(d) = ll.dsa {
+        if d.sel >= ctx.n_sel || d.kpool < 2 || d.n_top == 0 {
+            return Err("selection".into());
+        }
+        if let Some(m) = d.mean {
+            let dk = entry(d.ik)?.m;
+            norm_entry(entry, m.q_norm, dk)?.zip(norm_entry(entry, d.k_norm, dk)?).ok_or("indexer norms")?;
+            if !entry(d.iq)?.m.is_multiple_of(dk) || m.n_rot as u64 > dk || !dk.is_multiple_of(32) {
+                return Err("indexer shape".into());
+            }
+        }
+    }
     let mla = a.mla_rank != 0;
     let (row, dv) = if mla { (hd / 32 * 34, a.mla_rank as usize) } else { (2 * (hd / 32 * 34), hd) };
     let (c, b) = crate::attn_blocks::layer_block_params_out(row, partial_len(dv), ll.rel.is_some(), a.n_head as usize * dv).ok_or("block parameters")?;
@@ -167,6 +179,12 @@ fn recur_layer<'a>(entry: &impl Fn(u32) -> Result<&'a Entry, String>, ctx: &Chai
         return Err("output width".into());
     }
     let gw = if kda { hd } else { 1 };
+    let at = r.outputs().ok_or("merged products")?;
+    for (i, m) in [(r.q, at.qkv), (r.k, at.qkv), (r.v, at.qkv), (r.beta, at.beta), (r.gate, at.gate.1), (r.decay, at.decay.1)] {
+        if entry(i)?.m != m {
+            return Err(format!("outputs of product {i}"));
+        }
+    }
     let conv = cl * if kda { nv * hd } else { (2 * nk + nv) * hd } as u64;
     for (i, k) in [(r.conv_q, conv), (r.conv_k, conv), (r.conv_v, conv), (r.dt, (nv * gw) as u64), (r.a, nv as u64), (r.norm, hd as u64)] {
         norm_entry(entry, i, k)?;
@@ -176,7 +194,7 @@ fn recur_layer<'a>(entry: &impl Fn(u32) -> Result<&'a Entry, String>, ctx: &Chai
     for h in 0..nv {
         let hk = h % nk;
         let taps = if kda { [h * hd; 3] } else { [hk * hd, (nk + hk) * hd, 2 * nk * hd + h * hd] };
-        if !taps.iter().all(|&o| fits(o, hd)) || !fits(h, 1) || !fits(h * gw, gw) || !fits(h * hd, hd) {
+        if !taps.iter().all(|&o| fits(o, hd)) || !fits(h, 1) || !fits(at.decay.0 as usize + h * gw, gw) || !fits(at.gate.0 as usize + h * hd, hd) {
             return Err(format!("head {h} straddles a chunk"));
         }
         sl.record(r.slot as u64, h as u64).zip(sl.checkpoint(r.slot as u64, h as u64)).ok_or(format!("head {h} sequence leaves"))?;

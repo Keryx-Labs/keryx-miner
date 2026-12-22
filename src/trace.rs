@@ -8,7 +8,7 @@ use keryx_verifiable_inference::manifest::{self, Chain, Entry};
 use borsh::{BorshDeserialize, BorshSerialize};
 use keryx_verifiable_inference::merkle::{b3_chunk_cv, b3_path, b3_root, rt_range_proof, Hash, B3_CHUNK};
 use keryx_verifiable_inference::opening::{
-    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, HcAdd, HcMoe, HcSource, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening, SplitMoe, SplitOut,
+    self, ChunkRange, EntryOpening, ExpertIds, ExpertRow, FeedRow, HcAdd, HcMoe, HcSource, HcgAdd, LeafBytes, LeafChunk, LinkOpening, MoeAdd, Opening, SplitMoe, SplitOut,
     Point, PrefixPoint, ResidAdd, ResidOpening, ResidPoint, ResidSrc,
 };
 use keryx_verifiable_inference::prefix::{self, PrefixCtx};
@@ -26,19 +26,25 @@ pub const STAGE_1A: u8 = 1;
 /// Points opened per audited response.
 pub const POINTS: u32 = draw::POINTS;
 
-/// Trace slots: the H14 tiers in tier order, then the traced H18 tiers.
-pub(crate) const SLOTS: usize = 13;
+/// Trace slots: the H14 tiers in tier order, then the traced H18 tiers, then the H19 models.
+pub(crate) const SLOTS: usize = 18;
 
 /// Slot of each H18 tier; `None` = not traced. MUST follow the node's `TRACE_TIERS_H18`.
 const H18_SLOTS: [Option<u8>; crate::models::H18_TIER_COUNT] = [Some(6), Some(5), Some(8), Some(7), Some(9), Some(12), Some(10), Some(11)];
 
 /// Slot whose prefix context a slot uses.
-const CTX_SLOT: [usize; SLOTS] = [0, 1, 2, 3, 4, 0, 0, 2, 0, 0, 0, 0, 0];
+const CTX_SLOT: [usize; SLOTS] = [0, 1, 2, 3, 4, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Slot of each model of `models::H19_MODELS`.
+const H19_SLOTS: [u8; 5] = [13, 14, CERNO_SLOT, QWEN4_SLOT, DEEPSEEK_1214_SLOT];
 
 /// Trace slot of `model_id` serving `tier`; `None` = the tier is not traced.
 pub fn slot(model_id: &[u8; 32], tier: u8) -> Option<u8> {
-    if crate::models::H18_LINEUP.iter().any(|m| m.model_id == *model_id) {
-        return H18_SLOTS.get(tier as usize).copied().flatten();
+    if let Some(i) = crate::models::H19_MODELS.iter().position(|(m, _)| m.model_id == *model_id) {
+        return H19_SLOTS.get(i).copied();
+    }
+    if let Some(i) = crate::models::H18_LINEUP.iter().position(|m| m.model_id == *model_id) {
+        return H18_SLOTS.get(i).copied().flatten();
     }
     ((tier as usize) < 5).then_some(tier)
 }
@@ -58,6 +64,11 @@ const MANIFESTS: [Option<&[u8]>; SLOTS] = [
     Some(include_bytes!("../assets/trace-manifests/h18-tier6.bin")),
     Some(include_bytes!("../assets/trace-manifests/h18-tier7.bin")),
     Some(include_bytes!("../assets/trace-manifests/h18-tier5.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier2.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier4.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier3.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier5.bin")),
+    Some(include_bytes!("../assets/trace-manifests/h19-tier8.bin")),
 ];
 
 /// Prefix contexts of the audited tiers, in tier order. MUST equal the node's `TRACE_PREFIXES`.
@@ -184,6 +195,11 @@ const CHAIN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/chain-h18-tier6.bin"),
     include_bytes!("../assets/trace-manifests/chain-h18-tier7.bin"),
     include_bytes!("../assets/trace-manifests/chain-h18-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier2.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier3.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/chain-h19-tier8.bin"),
 ];
 
 /// Serialized manifests under the attention rule (attention and recurrent descriptors), in tier
@@ -202,6 +218,11 @@ const ATTN_MANIFESTS: [&[u8]; SLOTS] = [
     include_bytes!("../assets/trace-manifests/attn-h18-tier6.bin"),
     include_bytes!("../assets/trace-manifests/attn-h18-tier7.bin"),
     include_bytes!("../assets/trace-manifests/attn-h18-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier2.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier4.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier3.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier5.bin"),
+    include_bytes!("../assets/trace-manifests/attn-h19-tier8.bin"),
 ];
 
 /// Attention layers, recurrent layers and sequence heads of each manifest under the attention
@@ -220,6 +241,11 @@ const ATTN_SEQ: [(u32, u32, u32, u32, u32, u32); SLOTS] = [
     (11, 34, 64, 11, 0, 0),
     (40, 0, 1, 9, 4, 2),
     (7, 35, 32, 0, 0, 0),
+    (30, 0, 8, 0, 0, 0),
+    (48, 0, 8, 0, 0, 0),
+    (16, 48, 48, 0, 0, 0),
+    (10, 30, 32, 11, 0, 1),
+    (40, 0, 1, 9, 4, 2),
 ];
 
 /// Positions between recurrent state checkpoints when a manifest has no recurrent layer.
@@ -228,19 +254,24 @@ const DEFAULT_INTERVAL: u32 = 48;
 /// Stage-2 chain context of each tier, with the prefix embedding and norm entries of its
 /// manifest. MUST equal the node's `TRACE_CHAINS_H15`.
 const CHAIN_CTX: [Option<(ChainCtx, u32, u32)>; SLOTS] = [
-    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
-    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 523, embd_entry: 361, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 361, 362)),
-    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 48, layer_base: 523, embd_entry: 329, eps: 9.999999974752427e-07, embd_scale: 61.967735290527344, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 329, 330)),
-    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
-    Some((ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 27, layer_base: 503, embd_entry: 395, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 395, 396)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 316, embd_entry: 250, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 250, 251)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30, n_layers: 30, layer_base: 568, embd_entry: 266, eps: 9.999999974752427e-07, embd_scale: 53.06599807739258, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 266, 267)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 626, embd_entry: 496, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 496, 497)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 45, layer_base: 1079, embd_entry: 802, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 802, manifest::NONE)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
-    Some((ChainCtx { recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 42, layer_base: 735, embd_entry: 569, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 569, 570)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 523, embd_entry: 361, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 361, 362)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 48, layer_base: 523, embd_entry: 329, eps: 9.999999974752427e-07, embd_scale: 61.967735290527344, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 329, 330)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 27, layer_base: 503, embd_entry: 395, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 395, 396)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 315, embd_entry: 249, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 249, 250)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 32, layer_base: 316, embd_entry: 250, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 250, 251)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30, n_layers: 30, layer_base: 568, embd_entry: 266, eps: 9.999999974752427e-07, embd_scale: 53.06599807739258, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 266, 267)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 626, embd_entry: 496, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 496, 497)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 45, layer_base: 1079, embd_entry: 802, eps: 9.999999747378752e-06, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 802, manifest::NONE)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 42, layer_base: 735, embd_entry: 569, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 569, 570)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 30, n_layers: 30, layer_base: 568, embd_entry: 266, eps: 9.999999974752427e-07, embd_scale: 53.06599807739258, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 266, 267)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 48, n_layers: 48, layer_base: 1072, embd_entry: 737, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: false, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 737, 739)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 64, layer_base: 627, embd_entry: 497, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 }, 497, 498)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 717, embd_entry: 555, eps: 9.999999974752427e-07, embd_scale: 1.0, trim_last: true, n_used: 8, n_attn: 0, n_recur: 0, seq_heads: 0 }, 555, 556)),
+    Some((ChainCtx { output_role_feed: false, recur_out_f16: true, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 40, layer_base: 832, embd_entry: 546, eps: 9.999999682655225e-21, embd_scale: 1.0, trim_last: false, n_used: 6, n_attn: 0, n_recur: 0, seq_heads: 0 }, 546, manifest::NONE)),
 ];
 
 /// Positions whose head output a decision opening reads: every marker, then the pointer.
@@ -385,6 +416,18 @@ static QWEN3_8_TURBO_PREFIX: PrefixCtx = match PREFIXES {
     _ => panic!(),
 };
 
+/// Prefix context of the H19 tier 3. MUST equal the node's `CERNO_27B_PREFIX`.
+static CERNO_27B_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { offset: 3, embd_entry: 497, norm_entry: 498, ..p },
+    _ => panic!(),
+};
+
+/// Prefix context of the H19 tier 5. MUST equal the node's `QWEN4_35B_A3B_PREFIX`.
+static QWEN4_35B_A3B_PREFIX: PrefixCtx = match PREFIXES {
+    [Some(p), ..] => PrefixCtx { embd_entry: 555, norm_entry: 556, ..p },
+    _ => panic!(),
+};
+
 /// Prefix context of the H18 tier 5. MUST equal the node's `GLM5_3_FLASH_PREFIX`.
 /// Prefix context of the H18 tier 6. MUST equal the node's `DEEPSEEK41_PREFIX`.
 static DEEPSEEK41_PREFIX: PrefixCtx = PrefixCtx {
@@ -468,11 +511,29 @@ pub const LABEL_CTX: keryx_verifiable_inference::decision::DecisionCtx = keryx_v
     labels: &GLIDE_9B_LABELS,
 };
 
+/// Slot of the Cerno decision tier.
+pub const CERNO_SLOT: u8 = 15;
+
+/// Trace slot of the H19 tier 5.
+pub const QWEN4_SLOT: u8 = 16;
+
+/// Slot of the DeepSeek 1214 tier.
+pub const DEEPSEEK_1214_SLOT: u8 = 17;
+
+/// Output-head labels of the Cerno decision tier. MUST equal the node's `DecisionCtx` of `TRACE_TIERS_H19[3]`.
+pub const CERNO_CTX: keryx_verifiable_inference::decision::DecisionCtx = keryx_verifiable_inference::decision::DecisionCtx {
+    head_rank: 496,
+    marker_tok: keryx_verifiable_inference::manifest::NONE,
+    pointer_tok: 318,
+    labels: &GLIDE_9B_LABELS,
+};
+
 /// Decision head of `slot`; `None` for a chat slot.
 pub fn decision_ctx(slot: u8) -> Option<keryx_verifiable_inference::decision::DecisionCtx> {
     match slot {
         DECISION_SLOT => Some(DECISION_CTX),
         LABEL_SLOT => Some(LABEL_CTX),
+        CERNO_SLOT => Some(CERNO_CTX),
         _ => None,
     }
 }
@@ -502,11 +563,13 @@ pub const KIMI_PREFIX_OFFSET: u32 = 6;
 pub fn prefix_ctx(slot: u8) -> Option<&'static PrefixCtx> {
     match slot {
         DECISION_SLOT => return Some(&KEV_PREFIX),
-        7 => return Some(&INKLING_2_MINI_PREFIX),
-        8 => return Some(&GEMMA_4_26B_A4B_PREFIX),
+        7 | 14 => return Some(&INKLING_2_MINI_PREFIX),
+        8 | 13 => return Some(&GEMMA_4_26B_A4B_PREFIX),
         9 => return Some(&QWEN3_8_TURBO_PREFIX),
+        CERNO_SLOT => return Some(&CERNO_27B_PREFIX),
+        QWEN4_SLOT => return Some(&QWEN4_35B_A3B_PREFIX),
         10 => return Some(&GLM5_3_FLASH_PREFIX),
-        11 => return Some(&DEEPSEEK41_PREFIX),
+        11 | DEEPSEEK_1214_SLOT => return Some(&DEEPSEEK41_PREFIX),
         12 => return Some(&LING_3_2_AIR_PREFIX),
         _ => {}
     }
@@ -806,11 +869,45 @@ pub fn audited(seed: &Hash) -> bool {
     draw::audited(seed)
 }
 
+/// Generation allowance of each H19 tier, in hundredths of a DAA per token. MUST equal the node's
+/// `SERVICE_WINDOW_RATE_H19`.
+const SERVICE_RATE_H19: &[u64] = &[90, 208, 85, 70, 70, 70, 70, 70, 70];
+/// Most answer tokens each H19 tier counts. MUST equal the node's `AI_REQUEST_MAX_TOKENS_CAPS_H19`.
+const MAX_TOKENS_CAPS_H19: &[u32] = &[4_096; 9];
+/// Prompt tokens a sealed byte of a request without an announced count may stand for. MUST equal
+/// the node's `SEALED_BYTE_TOKENS_H19`.
+pub const SEALED_BYTE_TOKENS: u32 = 10;
+
+/// Generations a first opening and an attention phase are each allowed from H19.
+const FIRST_OPENING_GENERATIONS: u64 = 3;
+const PHASE_GENERATIONS: u64 = 2;
+
+/// Most answer tokens a request of `tier` accepted at `accepted_daa` may ask for.
+pub fn max_tokens_cap(tier: u8, accepted_daa: u64) -> u32 {
+    if accepted_daa >= crate::pom::h19_activation_daa() {
+        MAX_TOKENS_CAPS_H19.get(tier as usize).copied().unwrap_or(4_096)
+    } else {
+        4_096
+    }
+}
+
+/// Generation allowance of `generated` tokens on an H19 tier, in DAA. MUST equal the node's
+/// `generation_daa` under the H19 lineup.
+fn generation_daa_h19(tier: u8, generated: u32) -> u64 {
+    let rate = SERVICE_RATE_H19[(tier as usize).min(SERVICE_RATE_H19.len() - 1)];
+    let cap = MAX_TOKENS_CAPS_H19.get(tier as usize).copied().unwrap_or(4_096);
+    (rate * generated.min(cap) as u64).div_ceil(100)
+}
+
 /// Window to open the next attention phase once its child is drawn; matches the node.
-pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32) -> u64 {
+pub fn attn_phase_window_daa(tier: u8, max_tokens: u32, n_prompt: u32, n_pos: u32, accepted_daa: u64) -> u64 {
     const BASE_DAA: u64 = 3_000;
     const MAX_TOKENS_CAP: u32 = 4_096;
     const MAX_PROMPT: u32 = 131_072;
+    if accepted_daa >= crate::pom::h19_activation_daa() {
+        let generated = n_pos.saturating_sub(n_prompt).min(max_tokens);
+        return BASE_DAA + n_prompt.min(MAX_PROMPT) as u64 / 10 + PHASE_GENERATIONS * generation_daa_h19(tier, generated);
+    }
     let per_token: u64 = match tier {
         0..=2 => 2,
         3 => 3,
@@ -887,10 +984,14 @@ impl ResponseTrace {
     }
 }
 
-/// Opening window after the seed block, in DAA. MUST equal the node's `service_window_daa_at`.
-pub fn opening_window_daa(tier: u8, max_tokens: u32) -> u64 {
+/// Opening window after the seed block for `generated` answer tokens, in DAA. MUST equal the
+/// node's `first_opening_window_daa`.
+pub fn opening_window_daa(tier: u8, max_tokens: u32, generated: u32, accepted_daa: u64) -> u64 {
     const BASE_DAA: u64 = 3_000;
     const MAX_TOKENS_CAP: u32 = 4_096;
+    if accepted_daa >= crate::pom::h19_activation_daa() {
+        return BASE_DAA + FIRST_OPENING_GENERATIONS * generation_daa_h19(tier, generated.min(max_tokens));
+    }
     let per_token_daa: u64 = match tier {
         0..=2 => 2,
         3 => 3,
@@ -931,9 +1032,17 @@ pub fn service_work_daa(tier: u8, n_prompt: u32, generated: u32, accepted_daa: u
     const RATE: [u64; 5] = [90, 180, 85, 70, 35];
     const RATE_H18: &[u64] = &[90, 208, 85, 70, 70, 35, 35, 35];
     const MAX_TOKENS_CAP: u32 = 4_096;
-    let rates: &[u64] = if accepted_daa >= crate::pom::h18_activation_daa() { RATE_H18 } else { &RATE };
+    let h19 = accepted_daa >= crate::pom::h19_activation_daa();
+    let rates: &[u64] = if h19 {
+        SERVICE_RATE_H19
+    } else if accepted_daa >= crate::pom::h18_activation_daa() {
+        RATE_H18
+    } else {
+        &RATE
+    };
     let rate = rates[(tier as usize).min(rates.len() - 1)];
-    2 * (n_prompt as u64).div_ceil(100) + (rate * generated.min(MAX_TOKENS_CAP) as u64).div_ceil(100)
+    let (prompt_rate, cap) = if h19 { (5, MAX_TOKENS_CAPS_H19.get(tier as usize).copied().unwrap_or(MAX_TOKENS_CAP)) } else { (2, MAX_TOKENS_CAP) };
+    prompt_rate * (n_prompt as u64).div_ceil(100) + (rate * generated.min(cap) as u64).div_ceil(100)
 }
 
 /// Window the first opening of an attention audit adds for its prompt; matches the node.
@@ -1163,6 +1272,8 @@ pub struct ResidDraw {
     pub moe: Option<manifest::MoeLinks>,
     /// Hyper-connection streams of the layer: the drawn chunk is chunk `c` of stream `stream`.
     pub hc: Option<manifest::HcLinks>,
+    /// Gated hyper-connection streams of the layer, drawn the same way.
+    pub hcg: Option<manifest::HcgLinks>,
     pub stream: u64,
     /// Streams after the n-gram lookup of the layer, which its attention half reads.
     pub engram_out: Option<u32>,
@@ -1203,6 +1314,12 @@ impl ResidDraw {
     /// Chunks per stream of a hyper-connection layer of `dim` values.
     pub fn per_stream(dim: u64) -> u64 {
         4 * dim / B3_CHUNK as u64
+    }
+
+    /// Down product output of the gated half the residual closes, which holds the stream weights.
+    pub fn hcg_inject(&self) -> Option<u32> {
+        let (down, _, _) = self.hcg?.half(self.kind == Resid::Attn);
+        Some(2 * down + 1)
     }
 
     /// Mix product output of the half the residual closes.
@@ -1258,7 +1375,12 @@ fn link_leaf(m: &TierManifest, ctx: &ChainCtx, g_rank: u64) -> Option<Option<u32
     };
     Some(match pl.link {
         manifest::LINK_NONE | manifest::LINK_ENGRAM => None,
-        manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE if engram_out.is_some() => engram_out,
+        manifest::LINK_HC_ATTN_IN | manifest::LINK_HC_ATTN_PRE | manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_ATTN_PRE if engram_out.is_some() => engram_out,
+        manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_ATTN_PRE if layer == 0 => None,
+        manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_ATTN_PRE => Some(chain::resid_leaf(np, layer - 1, Resid::Out) as u32),
+        manifest::LINK_HCG_FFN_IN | manifest::LINK_HCG_FFN_PRE => Some(chain::resid_leaf(np, layer, Resid::Attn) as u32),
+        manifest::LINK_HCG_HEAD_IN | manifest::LINK_HCG_HEAD_PRE => Some(chain::resid_leaf(np, ctx.n_layers.checked_sub(1)? as u64, Resid::Out) as u32),
+        manifest::LINK_HCG_UP => Some(2 * pl.src + 1),
         manifest::LINK_ATTN_IN if layer == 0 => None,
         manifest::LINK_ATTN_IN => Some(chain::resid_leaf(np, layer - 1, Resid::Out) as u32),
         manifest::LINK_FFN_IN => Some(chain::resid_leaf(np, layer, Resid::Attn) as u32),
@@ -1317,7 +1439,9 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
     for i in 0..POINTS {
         let p = draw_point(m, rec.n_prompt, rec.n_pos, seed, i)?;
         if let Chain::Product(pl) = m.entry(p.g_rank).chain {
-            if matches!(pl.link, manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE | manifest::LINK_HC_HEAD_PRE) && pl.src != manifest::NONE {
+            if matches!(pl.link, manifest::LINK_HC_ATTN_PRE | manifest::LINK_HC_FFN_PRE | manifest::LINK_HC_HEAD_PRE | manifest::LINK_HCG_ATTN_PRE | manifest::LINK_HCG_FFN_PRE | manifest::LINK_HCG_HEAD_PRE)
+                && pl.src != manifest::NONE
+            {
                 extra.push((p.t, 2 * pl.src + 1));
             }
             if pl.link == manifest::LINK_HEAD_GATED {
@@ -1358,6 +1482,7 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
             c,
             moe: if site == 1 { ll.moe } else { None },
             hc: None,
+            hcg: None,
             stream: 0,
             engram_out: None,
             looped: if ll.split.is_some() { None } else { Some(ll.looped?) },
@@ -1378,14 +1503,14 @@ pub fn draw_chain(m: &TierManifest, pctx: &PrefixCtx, rec: &TraceRecord, seed: &
     let moe = ll.moe.filter(|_| kind == Resid::Out && ll.post_ffn == manifest::NONE);
     let rank = if kind == Resid::Attn { ll.proj } else { ll.down } as u64;
     let dim = m.entry(rank).m;
-    let (c, stream) = match ll.hc {
-        Some(hc) => {
-            let (s, jc, _) = chain::hc_resid_chunk(d[2], hc.n_hc as u64, dim)?;
+    let (c, stream) = match ll.hc.map(|h| h.n_hc).or(ll.hcg.map(|h| h.n_hc)) {
+        Some(n_hc) => {
+            let (s, jc, _) = chain::hc_resid_chunk(d[2], n_hc as u64, dim)?;
             (jc, s)
         }
         None => (d[2] % (4 * dim).div_ceil(B3_CHUNK as u64).max(1), 0),
     };
-    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe, hc: ll.hc, stream, engram_out: ll.engram.map(|e| e.out_leaf), looped: None, site: 0, moe_out: 0, split: None, down: 0 }, n_layers, extra })
+    Some(ChainDraw { points, prefix_t: draw_prefix(pctx, seed), resid: ResidDraw { t, layer, kind, rank, c, moe, hc: ll.hc, hcg: ll.hcg, stream, engram_out: ll.engram.map(|e| e.out_leaf), looped: None, site: 0, moe_out: 0, split: None, down: 0 }, n_layers, extra })
 }
 
 impl ChainDraw {
@@ -1416,9 +1541,12 @@ impl ChainDraw {
             add(r.t, 2 * moe.down_exps);
             add(r.t, 2 * moe.down_exps + 1);
             add(r.t, chain::router_leaf(np, self.n_layers, r.layer) as u32);
-            if r.hc.is_some() {
+            if r.hc.is_some() || r.hcg.is_some() {
                 add(r.t, 2 * moe.gate_exps);
             }
+        }
+        if let Some(l) = r.hcg_inject() {
+            add(r.t, l);
         }
         if let Some(l) = r.hc_mixes() {
             add(r.t, l);
@@ -1628,6 +1756,45 @@ pub fn chain_opening(
                     norm: norm_fragment(m, index, pl.norm as u64, block?)?,
                 }
             }
+            (manifest::LINK_HCG_UP, Some(l)) => {
+                let (b0, _) = keryx_verifiable_inference::hcg::fragment(block?, g.k);
+                let c = b0 * 32 / (B3_CHUNK / 4) as u64;
+                LinkOpening::Source { src: m.entry_opening(pl.src as u64), y: leaf_chunk(rec, p.t, *l, cap(p.t, *l)?, c)?, ids: None }
+            }
+            (
+                manifest::LINK_HCG_ATTN_IN
+                | manifest::LINK_HCG_FFN_IN
+                | manifest::LINK_HCG_HEAD_IN
+                | manifest::LINK_HCG_ATTN_PRE
+                | manifest::LINK_HCG_FFN_PRE
+                | manifest::LINK_HCG_HEAD_PRE,
+                l,
+            ) => {
+                let layer = m.entry_opening(ctx.layer_base as u64 + pl.layer as u64);
+                let src = match l {
+                    None => HcSource::Token(row_opening(m, index, ctx.embd_entry as u64, tok(p.t)? as u64)?),
+                    Some(l) => HcSource::Streams(leaf_bytes(rec, p.t, *l, cap(p.t, *l)?)),
+                };
+                let (b0, n) = keryx_verifiable_inference::hcg::fragment(block?, g.k);
+                let (lo, hi) = (b0 * 32, (b0 * 32 + n * 32).min(g.k));
+                if hi <= lo {
+                    return None;
+                }
+                if matches!(pl.link, manifest::LINK_HCG_ATTN_IN | manifest::LINK_HCG_FFN_IN | manifest::LINK_HCG_HEAD_IN) {
+                    LinkOpening::HcgIn { layer, src, norm: bytes_range(m, index, pl.norm as u64, 4 * lo, 4 * (hi - lo))? }
+                } else {
+                    let hc = match m.entry(ctx.layer_base as u64 + pl.layer as u64).chain {
+                        Chain::Layer(ll) => ll.hcg?,
+                        _ => return None,
+                    };
+                    let (nh, dim, per) = (hc.n_hc as u64, g.k, (B3_CHUNK / 4) as u64);
+                    let gl = 2 * pl.src + 1;
+                    let gy = cap(p.t, gl)?;
+                    let gate = (0..nh).map(|s| leaf_chunk(rec, p.t, gl, gy, (s * dim + lo) / per)).collect::<Option<Vec<_>>>()?;
+                    let weights = (0..nh).map(|s| bytes_range(m, index, pl.norm as u64, 4 * (s * dim + lo), 4 * (hi - lo)).map(|w| w.1)).collect::<Option<Vec<_>>>()?;
+                    LinkOpening::HcgPre { layer, src, gate, norm: m.entry_opening(pl.norm as u64), weights }
+                }
+            }
             (manifest::LINK_ENGRAM, None) => crate::trace_dsv41::engram_link(m, rec, tokens, pl.layer as u64, p.t, block?)?,
             (manifest::LINK_MIX_ATTN | manifest::LINK_MIX_FFN | manifest::LINK_LOOP_CTRL | manifest::LINK_MIX_HEAD, None) => {
                 use keryx_verifiable_inference::opening::{CtrlOpening, MixState};
@@ -1804,6 +1971,7 @@ pub fn chain_opening(
             let (e, range) = row_opening(m, index, ctx.embd_entry as u64, rtok as u64)?;
             ResidSrc::Token(e, range)
         }
+        (Some(l), None) if r.hcg.is_some() => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.dst_chunk(per_stream))?),
         (Some(l), None) => ResidSrc::Chunk(leaf_chunk(rec, r.t, l, cap(r.t, l)?, r.c)?),
     };
     let y_leaf = 2 * r.rank as u32 + 1;
@@ -1811,6 +1979,49 @@ pub fn chain_opening(
     let post = if r.kind == Resid::Attn { ll.post_attn } else { ll.post_ffn };
     let add = if let Some((_, add)) = looped_resid {
         add
+    } else if let Some(hc) = &r.hcg {
+        let (down, up, _) = hc.half(r.kind == Resid::Attn);
+        let ue = m.entry(up as u64);
+        let i = ue.k + r.stream;
+        let per_chunk = (B3_CHUNK / 4) as u64;
+        let il = 2 * down + 1;
+        let dim = m.entry(r.rank).m;
+        let (moe, shexp_gate) = match &r.moe {
+            None => (None, None),
+            Some(moe) => {
+                let n_used = ctx.n_used as u64;
+                let per_slot = dim * 4 / B3_CHUNK as u64;
+                let n_exp = m.entry(moe.router as u64).m;
+                let down_leaf = 2 * moe.down_exps + 1;
+                let down_y = cap(r.t, down_leaf)?;
+                let router_leaf = chain::router_leaf(np, ctx.n_layers as u64, r.layer) as u32;
+                let row = draw::point(seed, chain::RESID_POINT)[3] % n_exp;
+                let hm = HcMoe {
+                    scores: leaf_bytes(rec, r.t, router_leaf, cap(r.t, router_leaf)?),
+                    bias: match moe.probs_bias {
+                        manifest::NONE => Default::default(),
+                        b => bytes_range(m, index, b as u64, 0, 4 * n_exp)?,
+                    },
+                    ids: expert_ids(down_y, n_used)?,
+                    slots: (0..n_used).map(|sl| leaf_chunk(rec, r.t, down_leaf, down_y, sl * per_slot + r.c)).collect::<Option<Vec<_>>>()?,
+                    router_row: bytes_range(m, index, moe.router as u64, row * router_width(m, moe.router) * dim, router_width(m, moe.router) * dim)?,
+                    gate: m.entry_opening(moe.gate_exps as u64),
+                    x: leaf_bytes(rec, r.t, 2 * moe.gate_exps, cap(r.t, 2 * moe.gate_exps)?),
+                };
+                let gate = match moe.shexp_gate {
+                    manifest::NONE => None,
+                    g => Some(bytes_range(m, index, g as u64, 0, 4 * dim)?),
+                };
+                (Some(Box::new(hm)), gate)
+            }
+        };
+        ResidAdd::Hcg(Box::new(HcgAdd {
+            o: leaf_chunk(rec, r.t, y_leaf, y, r.c)?,
+            up: m.entry_opening(up as u64),
+            inject: leaf_chunk(rec, r.t, il, cap(r.t, il)?, i / per_chunk)?,
+            moe,
+            shexp_gate,
+        }))
     } else if let Some(hc) = &r.hc {
         let n = hc.n_hc as u64;
         let streams = match r.src_leaf(np) {
@@ -1895,7 +2106,7 @@ pub fn chain_opening(
         meta_path: b3_path(rpos, rec.n_leaves - 1),
         layer: m.entry_opening(ctx.layer_base as u64 + r.layer),
         product: m.entry_opening(r.rank),
-        dst: leaf_chunk(rec, r.t, r.dst_leaf(np), dst, if r.hc.is_some() { r.dst_chunk(per_stream) } else { r.c })?,
+        dst: leaf_chunk(rec, r.t, r.dst_leaf(np), dst, if r.hc.is_some() || r.hcg.is_some() { r.dst_chunk(per_stream) } else { r.c })?,
         src,
         add,
     };
@@ -2106,6 +2317,84 @@ mod tests {
         assert!(refused > 16, "{refused}");
     }
 
+    /// Gated hyper-connection openings built from a kit trace pass the node's checks, and a
+    /// residual with swapped stream weights is refused.
+    #[test]
+    fn gated_hyper_connection_openings_verify() {
+        use keryx_verifiable_inference::hcgkit::{Fault, HcgTier};
+        use keryx_verifiable_inference::testkit::layout_at;
+        let tier = HcgTier::new();
+        let offset = 2u32;
+        let request: Hash = std::array::from_fn(|i| (i * 31 + 7) as u8);
+        let mut toks: Vec<u32> = vec![5, 42];
+        toks.extend(request.iter().map(|&b| b as u32));
+        toks.extend([7, 9, 13]);
+        let n = toks.len() as u32;
+        let ctx = tier.chain_ctx();
+        let m = TierManifest { chain: Some(ctx), ..TierManifest::parse(&tier.manifest_file()).expect("kit manifest") };
+        assert_eq!(m.m_t, tier.tier().m_t);
+        let index = crate::pom::index_from_ram(tier.weights().to_vec());
+        assert_eq!(index.r_t, tier.tier().r_t);
+        let pctx = tier.prefix_ctx(offset);
+        let tokens: Vec<i32> = toks.iter().map(|&t| t as i32).collect();
+        // the engine writes no output product before the last prompt position
+        let outputs: Vec<usize> = (0..m.n_products as usize).filter(|&r| m.entry(r as u64).role == manifest::ROLE_OUTPUT).collect();
+        let run = |fault: Fault| {
+            let mut trace = tier.trace(&toks, n, fault);
+            for (t, p) in trace.positions.iter_mut().enumerate() {
+                if t + 1 < n as usize {
+                    for &r in &outputs {
+                        p.leaves[2 * r].clear();
+                        p.leaves[2 * r + 1].clear();
+                    }
+                }
+            }
+            let ubatch: Vec<u32> = (0..trace.positions.len() as u64).map(|t| layout_at(t, n).0).collect();
+            let leaves: Vec<Hash> = trace.positions.iter().flat_map(|p| p.leaves.iter().map(|b| *blake3::hash(b).as_bytes())).collect();
+            let rec = TraceRecord::new_chain(&m, n, ubatch, leaves, &tokens).expect("kit record");
+            let caps: Captures = trace
+                .positions
+                .iter()
+                .enumerate()
+                .flat_map(|(t, p)| p.leaves.iter().enumerate().map(move |(l, b)| ((t as u32, l as u32), b.clone())))
+                .collect();
+            (rec, caps)
+        };
+        let (rec, caps) = run(Fault::None);
+        let mut links = std::collections::BTreeMap::<String, u32>::new();
+        for s in 0..64u32 {
+            let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
+            let d = draw_chain(&m, &pctx, &rec, &seed).expect("draw");
+            let (o, r) = chain_opening(&m, &pctx, &rec, &tokens, &seed, &request, [0; 32], &d, &caps, &index).unwrap_or_else(|| panic!("seed {s}: no opening"));
+            for l in &o.links {
+                let k = match &l.1 {
+                    LinkOpening::HcgIn { src: HcSource::Token(_), .. } => "in-token",
+                    LinkOpening::HcgIn { .. } => "in",
+                    LinkOpening::HcgPre { src: HcSource::Token(_), .. } => "pre-token",
+                    LinkOpening::HcgPre { .. } => "pre",
+                    LinkOpening::Source { .. } => "up",
+                    _ => "other",
+                };
+                *links.entry(k.into()).or_default() += 1;
+            }
+            *links.entry(format!("resid-{:?}-{}", d.resid.kind, d.resid.layer)).or_default() += 1;
+            verify_chain_opening(&tier.tier(), &ctx, &pctx, &rec, &seed, &request, &o.encode(), &r.encode()).unwrap_or_else(|e| panic!("seed {s}: {e}"));
+        }
+        assert!(["in-token", "in", "pre-token", "pre", "up"].iter().all(|k| links.contains_key(*k)), "{links:?}");
+        assert!(links.keys().filter(|k| k.starts_with("resid")).count() >= 3, "{links:?}");
+
+        let (rec, caps) = run(Fault::SwappedStreams);
+        let refused = (0..64u32)
+            .filter(|s| {
+                let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
+                let d = draw_chain(&m, &pctx, &rec, &seed).unwrap();
+                let (o, r) = chain_opening(&m, &pctx, &rec, &tokens, &seed, &request, [0; 32], &d, &caps, &index).unwrap();
+                verify_chain_opening(&tier.tier(), &ctx, &pctx, &rec, &seed, &request, &o.encode(), &r.encode()).is_err_and(|e| e.starts_with("residual"))
+            })
+            .count();
+        assert!(refused > 0, "{refused}");
+    }
+
     #[test]
     fn deadlines_chain_behind_the_open_audits_of_the_key() {
         let work = service_work_daa(0, 0, 4_096, 0);
@@ -2126,11 +2415,11 @@ mod tests {
 
     #[test]
     fn the_attention_phase_window_scales_with_the_replay() {
-        assert_eq!(attn_phase_window_daa(0, 0, 0, 0), 3_000);
-        assert_eq!(attn_phase_window_daa(2, 1_000, 30_000, 30_900), 7_800);
-        assert_eq!(attn_phase_window_daa(4, 8_000, 0, 5_000), 19_384);
-        assert_eq!(attn_phase_window_daa(3, 100, 2_000, 9_000), 3_500);
-        assert_eq!(attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX), 16_107);
+        assert_eq!(attn_phase_window_daa(0, 0, 0, 0, 0), 3_000);
+        assert_eq!(attn_phase_window_daa(2, 1_000, 30_000, 30_900, 0), 7_800);
+        assert_eq!(attn_phase_window_daa(4, 8_000, 0, 5_000, 0), 19_384);
+        assert_eq!(attn_phase_window_daa(3, 100, 2_000, 9_000, 0), 3_500);
+        assert_eq!(attn_phase_window_daa(4, u32::MAX, u32::MAX, u32::MAX, 0), 16_107);
         assert_eq!(attn_first_prompt_daa(30_000), 9_000);
         assert_eq!(attn_first_prompt_daa(u32::MAX), 39_321);
     }
@@ -2213,6 +2502,27 @@ mod tests {
     }
 
     #[test]
+    fn h19_tier_5_matches_the_node() {
+        use crate::models::QWEN4_35B_A3B;
+        assert_eq!(slot(&QWEN4_35B_A3B.model_id, 5), Some(QWEN4_SLOT));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let root = "81fff67ba328ce62d2640c9bdc50664e4bd6e4c56c3bbfa9f5c697a9c043261d";
+        let p = TierManifest::for_tier(QWEN4_SLOT).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), (root, 921, 555));
+        let c = TierManifest::for_chain(QWEN4_SLOT).unwrap();
+        assert_eq!((hex(&c).as_str(), c.entries.len(), c.n_products), (root, 921, 555));
+        let a = TierManifest::for_attn(QWEN4_SLOT).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), (root, 921, 555));
+        let ac = a.chain.unwrap();
+        assert_eq!((ac.n_layers, ac.layer_base, ac.trim_last, ac.n_used), (40, 717, true, 8));
+        assert_eq!((ac.n_attn, ac.n_recur, ac.seq_heads, ac.n_sel, ac.n_comp, ac.n_engram), (10, 30, 32, 11, 0, 1));
+        assert_eq!(c.entries[ac.layer_base as usize].0.role, manifest::ROLE_LAYER);
+        let (_, pctx) = chain_ctx(QWEN4_SLOT).unwrap();
+        assert_eq!((pctx.offset, pctx.embd_entry, pctx.norm_entry, pctx.table), (6, 555, 556, prefix_ctx(0).unwrap().table));
+        assert_eq!((c.entries[555].0.role, c.entries[556].0.role), (manifest::ROLE_EMBD, manifest::ROLE_NORM));
+    }
+
+    #[test]
     fn h18_tier_4_matches_the_node() {
         use crate::models::QWEN3_8_27B_TURBO;
         assert_eq!(slot(&QWEN3_8_27B_TURBO.model_id, 4), Some(9));
@@ -2243,6 +2553,22 @@ mod tests {
         assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
         assert_eq!(a.n_leaves(), 1224);
         let pre = prefix_ctx(11).unwrap();
+        assert_eq!((pre.offset, pre.embd_entry, pre.table[0]), (5, 546, 191));
+    }
+
+    #[test]
+    fn h19_tier_8_matches_the_node() {
+        use crate::models::DEEPSEEK_V4_1_FLASH_1214;
+        assert_eq!(slot(&DEEPSEEK_V4_1_FLASH_1214.model_id, 8), Some(DEEPSEEK_1214_SLOT));
+        let hex = |m: &TierManifest| hex::encode(m.m_t);
+        let p = TierManifest::for_tier(DEEPSEEK_1214_SLOT).unwrap();
+        assert_eq!((hex(&p).as_str(), p.entries.len(), p.n_products), ("8b685990768b9c03859ca0925de7f4c9372102aaf3fb419e7e64540756c05e34", 548, 546));
+        let a = TierManifest::for_attn(DEEPSEEK_1214_SLOT).unwrap();
+        assert_eq!((hex(&a).as_str(), a.entries.len(), a.n_products), ("1e4aec549ed83fcc3a2016fd8e8a02bdcca8a043d37737cf05a2b4cabae74aa1", 962, 546));
+        let c = a.chain.unwrap();
+        assert_eq!((c.n_attn, c.seq_heads, c.n_sel, c.n_comp, c.n_engram), (40, 1, 9, 4, 2));
+        assert_eq!(a.n_leaves(), 1224);
+        let pre = prefix_ctx(DEEPSEEK_1214_SLOT).unwrap();
         assert_eq!((pre.offset, pre.embd_entry, pre.table[0]), (5, 546, 191));
     }
 

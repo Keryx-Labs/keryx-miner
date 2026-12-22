@@ -272,6 +272,9 @@ int  ggml_cuda_q8c_arm_capture(int device, uint32_t pos, uint32_t leaf_x, uint32
 int  ggml_cuda_q8c_read(int device, uint8_t* leaves, size_t leaves_cap, uint32_t* ubatch, size_t ubatch_cap, uint32_t* n_pos);
 int  ggml_cuda_q8c_read_capture(int device, uint8_t* x, size_t x_cap, uint8_t* y, size_t y_cap, uint32_t* x_len, uint32_t* y_len);
 int  ggml_cuda_q8c_arm_captures(int device, const uint32_t* pos, const uint32_t* leaf, uint32_t n, uint32_t slot_bytes);
+int  ggml_cuda_q8c_arm_captures_sized(int device, const uint32_t* pos, const uint32_t* leaf, const uint32_t* size, uint32_t n);
+int  ggml_cuda_q8c_arm_ranges(int device, const uint32_t* leaf, const uint32_t* lo, const uint32_t* hi, const uint32_t* size, uint32_t n);
+int  ggml_cuda_q8c_read_ranges(int device, uint8_t* out, size_t out_cap, uint32_t* lens, size_t lens_cap);
 int  ggml_cuda_q8c_read_captures(int device, uint8_t* out, size_t out_cap, uint32_t* lens, uint32_t n);
 int  ggml_cuda_q8c_set_pos(int device, uint32_t pos, uint32_t n);
 int  ggml_cuda_q8c_read_range(int device, uint32_t first, uint32_t n, uint8_t* leaves, size_t leaves_cap, uint32_t* ubatch,
@@ -513,22 +516,14 @@ extern "C" {
 
 // ABI version — the miner refuses to use a mismatched .so.
 static llama_sampler* keryx_make_sampler(const llama_model* model) {
-    // User-facing sampling (DRY -> repeat penalty -> temperature 0.7 / top_p 0.9) — the OPoI
-    // text is not consensus-relevant, but keep the flavor consistent.
-    //
-    // The flat repeat penalty alone does not stop these models: it charges a token once for
-    // having appeared, no matter how many times, so a repeated *sentence* pays almost nothing
-    // per token and the loop survives (observed on-chain with GLM-4-9B at 1.10 / 256). DRY
-    // penalises the continuation of an already-seen sequence, growing with its length, which is
-    // the failure mode we actually have. Standard settings: multiplier 0.8, base 1.75, loops
-    // allowed up to 2 tokens, scanning the whole context (-1). The break tokens keep normal
-    // structure (newlines, list markers, quotes) from counting as repetition.
+    // User-facing sampling (DRY -> temperature 0.7 / top_p 0.9); the text is not
+    // consensus-relevant. DRY only acts on a passage repeated verbatim past 64 tokens:
+    // a shorter bound or a flat repeat penalty corrupts figures, tables and code.
     static const char* dry_breakers[] = { "\n", ":", "\"", "*" };
     llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(smpl, llama_sampler_init_dry(
         llama_model_get_vocab(model),
-        0.8f, 1.75f, 2, -1, dry_breakers, sizeof(dry_breakers) / sizeof(dry_breakers[0])));
-    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(llama_model_get_vocab(model)), 256, 1.10f, 0.0f, 0.0f));
+        0.8f, 1.75f, 64, -1, dry_breakers, sizeof(dry_breakers) / sizeof(dry_breakers[0])));
     llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));
@@ -1231,6 +1226,93 @@ KERYX_EXPORT int keryx_llama_seq_replay(KeryxLlama* h, const int32_t* tokens, in
     if (ggml_cuda_q8s_roots(h->gpu, roots.data(), roots.size(), &n_leaves) != 0) return -5;
     return ggml_cuda_q8s_read_captures(h->gpu, bytes, bytes_cap, lens, cvs, cvs_cap, n_cvs, n) != 0 ? -6 : 0;
 #endif
+}
+
+// One replay of a traced response for three kinds of capture: leaf `leaf[k]` at position `pos[k]`
+// (at most `size[k]` bytes, laid out end to end in `out`); bytes `[lo[k], hi[k])` of sequence
+// leaf `stream[k]` as keryx_llama_seq_replay; and leaf `r_leaf[r]` at every position of
+// `[r_lo[r], r_hi[r])`, rows `r_size[r]` apart in `r_out`, ranges end to end, row lengths in
+// `r_lens`. Any list may be empty. Same return codes as keryx_llama_replay.
+KERYX_EXPORT int keryx_llama_replay_all_ranged(KeryxLlama* h, const int32_t* tokens, int n_tokens, int n_prompt,
+                                               const uint32_t* pos, const uint32_t* leaf, uint32_t n_caps, const uint32_t* size,
+                                               uint8_t* out, size_t out_cap, uint32_t* lens,
+                                               const uint32_t* stream, const uint64_t* lo, const uint64_t* hi, uint32_t n_spans,
+                                               uint32_t max_chunks, uint8_t* bytes, size_t bytes_cap, uint64_t* span_lens,
+                                               uint8_t* cvs, size_t cvs_cap, uint32_t* n_cvs,
+                                               const uint32_t* r_leaf, const uint32_t* r_lo, const uint32_t* r_hi, const uint32_t* r_size,
+                                               uint32_t n_ranges, uint8_t* r_out, size_t r_out_cap, uint32_t* r_lens, size_t r_lens_cap) {
+#ifdef __APPLE__
+    (void)h; (void)tokens; (void)n_tokens; (void)n_prompt; (void)pos; (void)leaf; (void)n_caps; (void)size;
+    (void)out; (void)out_cap; (void)lens; (void)stream; (void)lo; (void)hi; (void)n_spans; (void)max_chunks;
+    (void)bytes; (void)bytes_cap; (void)span_lens; (void)cvs; (void)cvs_cap; (void)n_cvs;
+    (void)r_leaf; (void)r_lo; (void)r_hi; (void)r_size; (void)n_ranges; (void)r_out; (void)r_out_cap; (void)r_lens; (void)r_lens_cap;
+    return -1;
+#else
+    if (!h || !h->traced || !tokens || n_prompt <= 0 || n_tokens < n_prompt || (n_caps == 0 && n_spans == 0 && n_ranges == 0)) return -1;
+    if (n_caps > 0 && (!pos || !leaf || !size || !out || !lens)) return -1;
+    if (n_ranges > 0 && (!r_leaf || !r_lo || !r_hi || !r_size || !r_out || !r_lens)) return -1;
+    for (uint32_t r = 0; r < n_ranges; r++) {
+        if (r_lo[r] >= r_hi[r] || r_hi[r] > (uint32_t)n_tokens) return -1;
+    }
+    if (n_spans > 0 && (!h->sequenced || !stream || !lo || !hi || !bytes || !span_lens || !cvs || !n_cvs)) return -1;
+    for (uint32_t k = 0; k < n_caps; k++) {
+        if (pos[k] >= (uint32_t)n_tokens) return -1;
+    }
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    if (n_spans > 0 && ggml_cuda_q8s_arm(h->gpu, stream, lo, hi, n_spans, max_chunks) != 0) return -5;
+    int rc = keryx_replay_begin(h, n_tokens);
+    if (rc != 0) return rc;
+    if (n_caps > 0 && ggml_cuda_q8c_arm_captures_sized(h->gpu, pos, leaf, size, n_caps) != 0) return -5;
+    if (n_ranges > 0 && ggml_cuda_q8c_arm_ranges(h->gpu, r_leaf, r_lo, r_hi, r_size, n_ranges) != 0) return -5;
+    // spans hash whole streams: only a replay without spans stops at its last position
+    uint32_t last = (uint32_t)n_tokens - 1;
+    if (n_spans == 0) {
+        last = 0;
+        for (uint32_t k = 0; k < n_caps; k++) last = std::max(last, pos[k]);
+        for (uint32_t r = 0; r < n_ranges; r++) last = std::max(last, r_hi[r] - 1);
+    }
+    rc = keryx_replay_to(h, tokens, n_prompt, last);
+    if (rc != 0) return rc;
+    if (n_caps > 0) {
+        rc = ggml_cuda_q8c_read_captures(h->gpu, out, out_cap, lens, n_caps);
+        if (rc != 0) return rc;
+    }
+    if (n_ranges > 0) {
+        rc = ggml_cuda_q8c_read_ranges(h->gpu, r_out, r_out_cap, r_lens, r_lens_cap);
+        if (rc != 0) return rc;
+    }
+    if (n_spans > 0) {
+        uint32_t n_leaves = 0;
+        std::vector<uint8_t> roots((size_t)2 * 1024 * 1024);
+        if (ggml_cuda_q8s_roots(h->gpu, roots.data(), roots.size(), &n_leaves) != 0) return -5;
+        if (ggml_cuda_q8s_read_captures(h->gpu, bytes, bytes_cap, span_lens, cvs, cvs_cap, n_cvs, n_spans) != 0) return -6;
+    }
+    return 0;
+#endif
+}
+
+// keryx_llama_replay_all_ranged without ranges.
+KERYX_EXPORT int keryx_llama_replay_all_sized(KeryxLlama* h, const int32_t* tokens, int n_tokens, int n_prompt,
+                                              const uint32_t* pos, const uint32_t* leaf, uint32_t n_caps, const uint32_t* size,
+                                              uint8_t* out, size_t out_cap, uint32_t* lens,
+                                              const uint32_t* stream, const uint64_t* lo, const uint64_t* hi, uint32_t n_spans,
+                                              uint32_t max_chunks, uint8_t* bytes, size_t bytes_cap, uint64_t* span_lens,
+                                              uint8_t* cvs, size_t cvs_cap, uint32_t* n_cvs) {
+    return keryx_llama_replay_all_ranged(h, tokens, n_tokens, n_prompt, pos, leaf, n_caps, size, out, out_cap, lens, stream, lo, hi,
+                                         n_spans, max_chunks, bytes, bytes_cap, span_lens, cvs, cvs_cap, n_cvs,
+                                         nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, 0);
+}
+
+// keryx_llama_replay_all_sized with every capture bounded by `slot_bytes`.
+KERYX_EXPORT int keryx_llama_replay_all(KeryxLlama* h, const int32_t* tokens, int n_tokens, int n_prompt,
+                                        const uint32_t* pos, const uint32_t* leaf, uint32_t n_caps, uint32_t slot_bytes,
+                                        uint8_t* out, size_t out_cap, uint32_t* lens,
+                                        const uint32_t* stream, const uint64_t* lo, const uint64_t* hi, uint32_t n_spans,
+                                        uint32_t max_chunks, uint8_t* bytes, size_t bytes_cap, uint64_t* span_lens,
+                                        uint8_t* cvs, size_t cvs_cap, uint32_t* n_cvs) {
+    const std::vector<uint32_t> size(n_caps, slot_bytes);
+    return keryx_llama_replay_all_sized(h, tokens, n_tokens, n_prompt, pos, leaf, n_caps, size.data(), out, out_cap, lens,
+                                        stream, lo, hi, n_spans, max_chunks, bytes, bytes_cap, span_lens, cvs, cvs_cap, n_cvs);
 }
 
 // Runs one tiny graph on `gpu` so a library without kernels for that device fails here rather

@@ -1,5 +1,5 @@
 use futures::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -97,6 +97,11 @@ type BlockHandle = JoinHandle<()>;
 /// Capability a pool announces in its subscribe result to take PoM proofs in base64.
 const PROOF_B64_CAPABILITY: (&str, &str) = ("keryx.proof_encoding", "b64");
 
+/// Lines waiting to go out to the pool: shares, answers, openings.
+const SEND_QUEUE_LEN: usize = 64;
+/// Latest jobs a share may still be sent for.
+const RECENT_JOBS_KEPT: usize = 128;
+
 /// Pool addresses that refused a base64 proof; they get hex for the rest of the process.
 static HEX_ONLY_POOLS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
 
@@ -107,7 +112,12 @@ struct ProofEncoding {
     b64: AtomicBool,
     /// Ids of the shares sent with a base64 proof, awaiting the pool's answer.
     sent_b64: std::sync::Mutex<HashSet<u32>>,
+    /// Base64 shares refused in a row for no known reason.
+    refusals: AtomicU32,
 }
+
+/// Base64 shares refused in a row before falling back to hex.
+const B64_REFUSALS_BEFORE_HEX: u32 = 3;
 
 impl ProofEncoding {
     /// The proof field of share `id`: `b64:` and base64 when the pool takes it, else hex.
@@ -126,6 +136,15 @@ impl ProofEncoding {
     /// Whether share `id` went out in base64; forgets it.
     fn was_b64(&self, id: u32) -> bool {
         self.sent_b64.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
+    }
+
+    /// Counts a base64 share the pool refused for no known reason; true once hex is due.
+    fn note_refusal(&self) -> bool {
+        self.refusals.fetch_add(1, Ordering::AcqRel) + 1 >= B64_REFUSALS_BEFORE_HEX
+    }
+
+    fn note_accept(&self) {
+        self.refusals.store(0, Ordering::Release);
     }
 }
 
@@ -190,6 +209,10 @@ pub struct StratumHandler {
     shares_stats: Arc<ShareStats>,
     /// AI responses awaiting the pool's ack, by id: when each was sent and its trace key.
     ai_response: Arc<Mutex<HashMap<u32, (Instant, Option<String>)>>>,
+    /// Latest job ids from the pool, newest last.
+    recent_jobs: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Trace record uploads held until the pool accepts their answer, by response id.
+    record_uploads: Arc<std::sync::Mutex<HashMap<u32, (Instant, String, RecordUpload)>>>,
     shares_pending: PendingShares,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
@@ -391,7 +414,7 @@ impl StratumHandler {
         };
 
         let client = Framed::new(socket, NewLineJsonCodec::new());
-        let (send_channel, recv) = mpsc::channel::<StratumLine>(3);
+        let (send_channel, recv) = mpsc::channel::<StratumLine>(SEND_QUEUE_LEN);
         let (sink, stream) = client.split();
         let write_handle = tokio::spawn(async move { ReceiverStream::new(recv).map(Ok).forward(sink).await });
 
@@ -401,6 +424,7 @@ impl StratumHandler {
         let current_task_slot: Arc<Mutex<Option<CurrentTask>>> = Arc::new(Mutex::new(None));
         let inference_cache: InferenceCache =
             Arc::new(Mutex::new(InferenceCacheInner { results: HashMap::new(), in_progress: HashSet::new() }));
+        let recent_jobs = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let (block_channel, block_handle) = Self::create_block_channel(
             send_channel.clone(),
             miner_address.clone(),
@@ -409,6 +433,7 @@ impl StratumHandler {
             Arc::clone(&current_task_slot),
             Arc::clone(&inference_cache),
             Arc::clone(&proof_encoding),
+            Arc::clone(&recent_jobs),
         );
         let shared = audit::shared();
         let openings_pending = Arc::new(Mutex::new(HashSet::new()));
@@ -431,6 +456,8 @@ impl StratumHandler {
             last_stratum_id,
             shares_stats: share_state,
             ai_response: Arc::new(Mutex::new(HashMap::new())),
+            recent_jobs,
+            record_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shares_pending,
             keepalive_interval: Duration::from_secs(keepalive_seconds.max(1)),
             keepalive_timeout: Duration::from_secs(keepalive_timeout_seconds.max(1)),
@@ -465,6 +492,7 @@ impl StratumHandler {
         current_task_slot: Arc<Mutex<Option<CurrentTask>>>,
         inference_cache: InferenceCache,
         proof_encoding: Arc<ProofEncoding>,
+        recent_jobs: Arc<std::sync::Mutex<VecDeque<String>>>,
     ) -> (Sender<BlockSeed>, BlockHandle) {
         let (send, recv) = mpsc::channel::<BlockSeed>(1);
 
@@ -475,6 +503,14 @@ impl StratumHandler {
                     BlockSeed::PartialBlock { nonce, id, pom_proof, task_root, .. } => (nonce, id, pom_proof, task_root),
                     BlockSeed::FullBlock { .. } => unreachable!(),
                 };
+                let current = {
+                    let jobs = recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    jobs.is_empty() || jobs.contains(&job_id)
+                };
+                if !current {
+                    debug!("Share for job {} not sent: the pool has moved on", job_id);
+                    continue;
+                }
                 let msg_id = last_stratum_id.fetch_add(1, Ordering::SeqCst);
                 shares_pending.lock().await.insert(msg_id, job_id.clone());
                 let nonce_hex = format!("{:016x}", nonce);
@@ -582,10 +618,18 @@ impl StratumHandler {
         if let Some((_, traced)) = acked {
             match (&msg.payload, &msg.error) {
                 (StratumLinePayload::StratumResult { result: StratumResult::Plain(Some(true)) }, None) => {
-                    info!("AI response accepted")
+                    info!("AI response accepted");
+                    let held = result_id.and_then(|id| self.record_uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id));
+                    if let Some((_, task_id, upload)) = held {
+                        spawn_upload(&task_id, upload);
+                    }
                 }
                 _ => {
                     warn!("AI response rejected: {:?}", msg.error);
+                    let held = result_id.and_then(|id| self.record_uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id));
+                    if let Some((_, task_id, _)) = held {
+                        info!("AI request {}: trace record not sent (answer rejected)", task_id);
+                    }
                     if let Some(key) = traced.filter(|_| msg.error.is_some()) {
                         audit::remove(&mut *self.pool_traces.lock().await, &key);
                     }
@@ -616,7 +660,9 @@ impl StratumHandler {
                     StratumLinePayload::StratumResult { result } if id.is_some() => {
                         match result {
                             StratumResult::Plain(Some(true)) | StratumResult::Eth((true, _)) => {
-                                self.proof_encoding.was_b64(id.expect("We checked id is not none"));
+                                if self.proof_encoding.was_b64(id.expect("We checked id is not none")) {
+                                    self.proof_encoding.note_accept();
+                                }
                                 if let Some(_jobid) = self
                                     .shares_pending
                                     .lock()
@@ -654,7 +700,7 @@ impl StratumHandler {
                                 if let Some(jobid) = self.shares_pending.lock().await.remove(&id) {
                                     self.shares_stats.low_diff.fetch_add(1, Ordering::SeqCst);
                                     warn!("Share rejected by pool (Job id: {:?})", jobid);
-                                    if self.proof_encoding.was_b64(id) {
+                                    if self.proof_encoding.was_b64(id) && self.proof_encoding.note_refusal() {
                                         self.fall_back_to_hex();
                                     }
                                 } else {
@@ -673,6 +719,13 @@ impl StratumHandler {
                         StratumCommand::MiningNotify(notify) => {
                             let job = MiningJob::try_from(notify)?;
                             self.last_job = Instant::now();
+                            {
+                                let mut jobs = self.recent_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                jobs.push_back(job.id.clone());
+                                while jobs.len() > RECENT_JOBS_KEPT {
+                                    jobs.pop_front();
+                                }
+                            }
                             audit::observe_daa(job.daa_score);
                             self.last_daa = job.daa_score;
                             self.declare_models().await?;
@@ -796,12 +849,8 @@ impl StratumHandler {
                     warn!("Stratum: error for request {} ignored: {}", id, error);
                     return Ok(());
                 };
-                if self.proof_encoding.was_b64(id) {
-                    // Any refusal of a base64 proof means hex from now on, on a kept connection.
-                    self.shares_stats.low_diff.fetch_add(1, Ordering::SeqCst);
-                    warn!("Share rejected by pool (Job id: {:?}): {}", jobid, error);
+                if self.proof_encoding.was_b64(id) && matches!(code, ErrorCode::Unknown) && self.proof_encoding.note_refusal() {
                     self.fall_back_to_hex();
-                    return Ok(());
                 }
                 match code {
                     ErrorCode::Unknown | ErrorCode::Busy => {
@@ -895,6 +944,14 @@ impl StratumHandler {
             return Err(format!("No job from the pool for {} s", JOB_TIMEOUT.as_secs()).into());
         }
         self.ai_response.lock().await.retain(|_, (since, _)| now.duration_since(*since) < self.keepalive_timeout);
+        let unanswered: Vec<(String, RecordUpload)> = {
+            let mut held = self.record_uploads.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u32> = held.iter().filter(|(_, (since, ..))| now.duration_since(*since) >= self.keepalive_timeout).map(|(id, _)| *id).collect();
+            ids.into_iter().filter_map(|id| held.remove(&id)).map(|(_, task, up)| (task, up)).collect()
+        };
+        for (task_id, upload) in unanswered {
+            spawn_upload(&task_id, upload);
+        }
         if let Some((_, since)) = self.keepalive_pending {
             if now.duration_since(since) >= self.keepalive_timeout {
                 return Err("Stratum keepalive timed out".into());
@@ -1105,6 +1162,7 @@ impl StratumHandler {
         let sender = self.send_channel.clone();
         let worker = self.miner_address.clone();
         let pending = self.ai_response.clone();
+        let uploads = self.record_uploads.clone();
         let last_id = self.last_stratum_id.clone();
         let traces = self.pool_traces.clone();
         let created_daa = audit::current_daa().min(daa);
@@ -1127,6 +1185,7 @@ impl StratumHandler {
                         &request_hash,
                         chain,
                         attention,
+                        None,
                     ) else {
                         warn!("AI request {}: traced inference failed — no answer", request.task_id);
                         if let Some(line) = request.refusal("inference failed") {
@@ -1197,20 +1256,26 @@ impl StratumHandler {
             let id = ids.fetch_add(1, Ordering::SeqCst);
             match request.response(id, worker, &text, traced) {
                 Ok(line) => {
-                    if let Some((url, device, trace)) = record.take() {
+                    let upload: Option<RecordUpload> = record.take().map(|(url, device, trace)| {
                         let (task_id, model_id, max_tokens) = (request.task_id.clone(), request.model_id, request.max_tokens as u32);
                         let tier = tier.unwrap_or_default();
-                        let spawned = std::thread::Builder::new().name("trace-upload".into()).spawn(move || {
+                        Box::new(move || {
                             let header = keryx_miner::trace_record::header(model_id, tier, request_hash, max_tokens, device);
                             let blob = keryx_miner::trace_record::encode_record(&header, &trace);
                             match ai::upload_record(&url, &task_id, &blob) {
                                 Ok(status) => info!("AI request {}: trace record sent ({} B, HTTP {})", task_id, blob.len(), status),
                                 Err(e) => warn!("AI request {}: trace record not sent ({})", task_id, e),
                             }
-                        });
-                        if let Err(e) = spawned {
-                            warn!("AI request {}: trace record not sent ({})", request.task_id, e);
+                        }) as RecordUpload
+                    });
+                    if let Some(upload) = upload {
+                        let mut held = uploads.lock().unwrap_or_else(|e| e.into_inner());
+                        if held.len() >= MAX_PENDING_IDS {
+                            for (_, (_, task_id, up)) in held.drain() {
+                                spawn_upload(&task_id, up);
+                            }
                         }
+                        held.insert(id, (Instant::now(), request.task_id.clone(), upload));
                     }
                     {
                         let mut pending = pending.blocking_lock();
@@ -1222,6 +1287,10 @@ impl StratumHandler {
                     if out.blocking_send(line).is_err() {
                         pending.blocking_lock().remove(&id);
                         warn!("AI response {}: connection closed — kept for a resend", request.task_id);
+                        let held = uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                        if let Some((_, task_id, upload)) = held {
+                            spawn_upload(&task_id, upload);
+                        }
                     }
                 }
                 Err(error) => {
@@ -1635,6 +1704,16 @@ fn do_inference_and_upload(
             warn!("Inference [{}]: IPFS upload failed: {}", stable_id, e);
             None
         }
+    }
+}
+
+/// A trace record upload, run once the pool's verdict on its answer is known.
+type RecordUpload = Box<dyn FnOnce() + Send>;
+
+/// Runs `upload` on its own thread.
+fn spawn_upload(task_id: &str, upload: RecordUpload) {
+    if let Err(e) = std::thread::Builder::new().name("trace-upload".into()).spawn(upload) {
+        warn!("AI request {}: trace record not sent ({})", task_id, e);
     }
 }
 

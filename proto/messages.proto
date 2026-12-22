@@ -141,6 +141,8 @@ message KaspadMessage {
     GetServiceProvidersResponseMessage getServiceProvidersResponse = 1125;
     GetAwaitedOpeningsRequestMessage getAwaitedOpeningsRequest = 1126;
     GetAwaitedOpeningsResponseMessage getAwaitedOpeningsResponse = 1127;
+    GetRequestPromptRequestMessage getRequestPromptRequest = 1134;
+    GetRequestPromptResponseMessage getRequestPromptResponse = 1135;
   }
 }
 

@@ -177,6 +177,18 @@ impl CompSelDraw {
     }
 }
 
+impl CompSelDraw {
+    /// One span over every compressed row the selection at the drawn position can keep.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let Some(t) = self.t else { return Some(Vec::new()) };
+        let c = &self.c;
+        let ratio = c.ratio as u64;
+        let rb = c.row_len as u64 / 32 * 34;
+        let leaf = chain::seq_layout(&m.chain?).comp(c.slot as u64)?;
+        Some(SpanPlan::new(leaf, n_pos / ratio * rb, 0, (t + 1) / ratio * rb).into_iter().collect())
+    }
+}
+
 /// The two-level selection opening of `d` from its captures and spans.
 #[allow(clippy::too_many_arguments)]
 pub fn comp_sel_opening(
@@ -237,12 +249,14 @@ fn token_map(root: &Hash) -> Option<std::sync::Arc<Vec<u8>>> {
 }
 
 /// Makes the n-gram tables of a model openable: the weight index of `table_gguf` (tree kept as
-/// `engram-tree.bin`) and the token map stored in `body_gguf`. Returns the table root.
-pub fn register_engram(body_gguf: &str, table_gguf: &str, model_id: Hash) -> Result<Hash, String> {
-    let mut f = std::fs::File::open(body_gguf).map_err(|e| format!("{body_gguf}: {e}"))?;
-    let arch = "deepseek41";
-    let map = crate::gguf::read_i32_array(&mut f, &format!("{arch}.engram.token_map")).map_err(|e| e.to_string())?.ok_or("no token map in the model")?;
-    register_token_map(&map);
+/// `engram-tree.bin`) and, under `token_map_arch`, the token map stored in `body_gguf`. Returns the
+/// table root.
+pub fn register_engram(body_gguf: &str, table_gguf: &str, model_id: Hash, token_map_arch: Option<&str>) -> Result<Hash, String> {
+    if let Some(arch) = token_map_arch {
+        let mut f = std::fs::File::open(body_gguf).map_err(|e| format!("{body_gguf}: {e}"))?;
+        let map = crate::gguf::read_i32_array(&mut f, &format!("{arch}.engram.token_map")).map_err(|e| e.to_string())?.ok_or("no token map in the model")?;
+        register_token_map(&map);
+    }
     let index = crate::pom::WeightIndex::build_from_gguf_named(table_gguf, model_id, "engram-tree.bin").map_err(|e| e.to_string())?;
     let root = index.r_t;
     crate::pom::register_table_index(std::sync::Arc::new(index));
@@ -267,6 +281,17 @@ pub fn engram_link(m: &TierManifest, rec: &TraceRecord, tokens: &[i32], layer: u
     let prev: Vec<PrevToken> =
         (0..shifts).map(|s| t - 1 - s).map(|q| Some(PrevToken { tok: tok(q)?, meta_path: b3_path(rec.leaves_at(q), nl - 1), pos_path: rec.pos_path(q) })).collect::<Option<_>>()?;
     let toks: Vec<u32> = std::iter::once(tok(t)).chain(prev.iter().map(|p| Some(p.tok))).collect::<Option<_>>()?;
+    if e.ple.is_some() {
+        let mut ids = keryx_verifiable_inference::ple::token_ids(&toks, e.pad);
+        ids.resize(e.n_gram as usize, None);
+        let rows = keryx_verifiable_inference::engram::engram_rows(&e, &ids)?;
+        let d = e.head_dim as u64;
+        let row = *rows.get((block * 32 / d) as usize)? as u64;
+        let rb = keryx_verifiable_inference::quant::row_bytes(e.table_type, d as usize)? as u64;
+        let table = crate::pom::table_index(&e.table_root)?;
+        let row = crate::trace::range_proof(&table, row * rb / 32, ((row + 1) * rb - 1) / 32)?;
+        return Some(LinkOpening::Engram { layer: m.entry_opening(le), prev, map: Vec::new(), row });
+    }
     let map = token_map(&e.map_root)?;
     let leaves: Vec<Hash> = map.chunks_exact(32).map(|c| *blake3::hash(c).as_bytes()).collect();
     let mut ids = Vec::with_capacity(e.n_gram as usize);
@@ -316,8 +341,17 @@ pub fn draw_engram(m: &TierManifest, rec: &TraceRecord, seed: &Hash) -> Option<E
     let d = draw::point(seed, ENGRAM_POINT);
     let module = d[1] % ctx.n_engram as u64;
     let (layer, ll, e) = find_layer(m, |ll| ll.engram.filter(|e| e.module as u64 == module))?;
-    let n_hc = ll.hc?.n_hc as u64;
-    let dim = m.entry(e.kv as u64).m.checked_div(n_hc + 1)?;
+    // a lookup with a convolution keys each gated stream; the other kind adds a value row
+    let (n_hc, dim) = match e.ple {
+        Some(_) => {
+            let n = ll.hcg?.n_hc as u64;
+            (n, m.entry(e.kv as u64).m.checked_div(n)?)
+        }
+        None => {
+            let n = ll.hc?.n_hc as u64;
+            (n, m.entry(e.kv as u64).m.checked_div(n + 1)?)
+        }
+    };
     let per = 4 * dim / keryx_verifiable_inference::merkle::B3_CHUNK as u64;
     if layer == 0 || per == 0 {
         return None;
@@ -334,10 +368,26 @@ impl EngramDraw {
         chain::resid_leaf(np, self.layer - 1, chain::Resid::Out) as u32
     }
 
-    /// Captures at the drawn position: the streams after and before the lookup, the value product.
-    pub fn captures(&self, np: u64) -> Vec<(u32, u32)> {
+    /// Captures at the drawn position: the streams after and before the lookup, the value product;
+    /// with a convolution, the value and stream gates of each position it reads.
+    pub fn captures(&self, np: u64, ctx: &keryx_verifiable_inference::chain::ChainCtx) -> Vec<(u32, u32)> {
         let t = self.t as u32;
-        vec![(t, self.e.out_leaf), (t, self.src_leaf(np)), (t, 2 * self.e.kv + 1)]
+        let mut out = vec![(t, self.e.out_leaf), (t, self.src_leaf(np)), (t, 2 * self.e.kv + 1)];
+        if let Some(ple) = self.e.ple {
+            let gates = chain::sel_leaf(np, ctx.n_layers as u64, chain::n_router(ctx), ple.gates as u64) as u32;
+            for p in self.taps() {
+                out.extend([(p as u32, 2 * ple.value + 1), (p as u32, gates)]);
+            }
+        }
+        out
+    }
+
+    /// Positions the convolution of a lookup reads, oldest first, the drawn one last.
+    pub fn taps(&self) -> Vec<u64> {
+        let Some(ple) = self.e.ple else { return Vec::new() };
+        let (cl, dil) = (ple.conv_len as u64, ple.dilation as u64);
+        let n_taps = cl.min(self.t / dil + 1);
+        (cl - n_taps..cl).map(|i| self.t - (cl - 1 - i) * dil).collect()
     }
 }
 
@@ -365,6 +415,47 @@ pub fn engram_opening(
         .collect::<Result<Vec<_>, String>>()?
         .into_iter()
         .unzip();
+    if let Some(ple) = e.ple {
+        use keryx_verifiable_inference::opening::{PleOpening, PleTap};
+        let (dim, st) = (d.dim, d.stream);
+        let len = (keryx_verifiable_inference::merkle::B3_CHUNK / 4) as u64;
+        let first = st * dim + d.chunk * len;
+        let gates = chain::sel_leaf(np, ctx.n_layers as u64, chain::n_router(&ctx), ple.gates as u64) as u32;
+        let taps = d
+            .taps()
+            .into_iter()
+            .map(|p| {
+                let at = |leaf: u32| caps.get(&(p as u32, leaf)).ok_or_else(|| format!("no capture of leaf {leaf} at {p}"));
+                let vl = 2 * ple.value + 1;
+                Ok(PleTap { value: crate::trace::leaf_bytes(rec, p, vl, at(vl)?), gates: crate::trace::leaf_bytes(rec, p, gates, at(gates)?), pos_path: rec.pos_path(p) })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let wb = match m.entry(ple.conv as u64).wtype {
+            0 => 4,
+            keryx_verifiable_inference::quant::BF16 => 2,
+            _ => return Err("convolution weight type".into()),
+        };
+        let cl = ple.conv_len as u64;
+        let norm = |entry: u32, from: u64, n: u64| bytes_range(m, index, entry as u64, 4 * from, 4 * n).ok_or_else(|| format!("no weights of entry {entry}"));
+        return Ok(EngramOpening {
+            response_txid,
+            pos_root: rec.trace_root,
+            seq_root: seq.root,
+            layer: m.entry_opening(ctx.layer_base as u64 + d.layer),
+            kv: m.entry_opening(e.kv as u64),
+            gate: Default::default(),
+            pos_path: rec.pos_path(t),
+            dst: chunk(e.out_leaf, out, base + d.chunk)?,
+            x,
+            key,
+            value: Default::default(),
+            ple: Some(Box::new(PleOpening {
+                norms: vec![norm(ple.key_norm, st * dim, dim)?, norm(ple.query_norm, st * dim, dim)?, norm(ple.conv_norm, first, len)?],
+                conv: bytes_range(m, index, ple.conv as u64, first * cl * wb, len * cl * wb).ok_or("no convolution weights")?,
+                taps,
+            })),
+        });
+    }
     Ok(EngramOpening {
         response_txid,
         pos_root: rec.trace_root,
@@ -377,6 +468,7 @@ pub fn engram_opening(
         x,
         key,
         value: chunk(2 * e.kv + 1, y, d.n_hc * per + d.chunk)?,
+        ple: None,
     })
 }
 
@@ -494,6 +586,69 @@ impl CompAttnDraw {
             let lo = (self.t * nh + self.qh) * 4;
             out.push(SpanPlan::new(layout.lse(a.slot as u64, 0)?, n_pos * nh * 4, lo, lo + 4)?);
         }
+        Some(out)
+    }
+
+    /// This draw with a selection of the shape the drawn position has, for what depends on the
+    /// tree alone.
+    pub fn shaped(&self) -> Self {
+        let mut d = self.clone();
+        if d.ids.is_none() && d.c.ratio > 0 {
+            let n_vis = (d.t + 1) / d.c.ratio as u64;
+            d.ids = Some(vec![0; (n_vis as usize).min(d.c.n_top as usize)]);
+        }
+        d
+    }
+
+    /// The anchor captures of every leaf phase, none past `max`.
+    pub fn leaf_captures(&self, max: usize) -> Option<Vec<(u32, u32)>> {
+        let tree = self.tree()?;
+        let depth = tree.depth() as usize;
+        let mut out = Vec::new();
+        let mut stack: Vec<Vec<u64>> = vec![Vec::new()];
+        while let Some(path) = stack.pop() {
+            let (v0, _) = tree.node(&path)?;
+            if v0 >= self.n_w {
+                continue;
+            }
+            if path.len() == depth {
+                if let Some(ps) = self.anchor(&path)? {
+                    out.push((ps as u32, 2 * self.a.k + 1));
+                    if out.len() > max {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            for i in 0..tree.children(&path)?.len() as u64 {
+                let mut p = path.clone();
+                p.push(i);
+                stack.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    /// Spans covering every phase whatever the selection keeps: the window rows, every
+    /// compressed row visible at the drawn position, and the head's mass.
+    pub fn cover(&self, m: &TierManifest, n_pos: u64) -> Option<Vec<SpanPlan>> {
+        let layout = chain::seq_layout(&m.chain?);
+        let (a, c) = (&self.a, &self.c);
+        let rb = (a.head_dim / 32 * 34) as u64;
+        let mut out = Vec::new();
+        if self.n_w > 0 {
+            out.push(SpanPlan::new(layout.kcache(a.slot as u64, 0)?, n_pos * rb, self.w0 * rb, (self.w0 + self.n_w) * rb)?);
+        }
+        if c.ratio > 0 {
+            let crb = c.row_len as u64 / 32 * 34;
+            let (ratio, total) = (c.ratio as u64, n_pos / c.ratio as u64 * crb);
+            out.extend(SpanPlan::new(layout.comp(c.slot as u64)?, total, 0, total.min((self.t + 1) / ratio * crb)));
+        }
+        let nh = a.n_head as u64;
+        let lo = (self.t * nh + self.qh) * 4;
+        out.push(SpanPlan::new(layout.lse(a.slot as u64, 0)?, n_pos * nh * 4, lo, lo + 4)?);
         Some(out)
     }
 
@@ -750,9 +905,20 @@ mod tests {
 
     #[test]
     fn n_gram_links_match_the_node_and_verify() {
-        use keryx_verifiable_inference::engramkit::{build_link, K, N};
+        n_gram_links(keryx_verifiable_inference::engramkit::build_link(false));
+    }
+
+    /// The same for lookups whose value joins through a convolution, read without a token map.
+    #[test]
+    fn convolved_n_gram_links_match_the_node_and_verify() {
+        for value in [false, true] {
+            n_gram_links(keryx_verifiable_inference::engramkit::build_link_with(false, Some(value)));
+        }
+    }
+
+    fn n_gram_links(kit: keryx_verifiable_inference::engramkit::LinkKit) {
+        use keryx_verifiable_inference::engramkit::{K, N};
         use keryx_verifiable_inference::testkit::layout_at;
-        let kit = build_link(false);
         let mut file = b"KXMANIF2".to_vec();
         file.extend((kit.entries.len() as u32).to_le_bytes());
         file.extend((kit.tier.n_products as u32).to_le_bytes());
@@ -768,8 +934,10 @@ mod tests {
         let table = std::sync::Arc::new(crate::pom::index_from_ram(kit.table.clone()));
         assert_eq!(table.r_t, kit.e.table_root);
         crate::pom::register_table_index(table);
-        let map: Vec<i32> = kit.map.iter().map(|&v| v as i32).collect();
-        assert_eq!(register_token_map(&map), kit.e.map_root);
+        if kit.e.ple.is_none() {
+            let map: Vec<i32> = kit.map.iter().map(|&v| v as i32).collect();
+            assert_eq!(register_token_map(&map), kit.e.map_root);
+        }
         let resp = keryx_verifiable_inference::verify::ResponseCtx { trace_root: rec.trace_root, n_prompt: N as u32, n_pos: N as u32 };
         let mut at_start = 0;
         for s in 0..32u32 {
@@ -806,7 +974,7 @@ mod tests {
             for s in 0..32u32 {
                 let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
                 let d = draw_engram(&m, &rec, &seed).expect("draw");
-                assert!(d.captures(m.n_products as u64).iter().all(|c| caps.contains_key(c)));
+                assert!(d.captures(m.n_products as u64, &m.chain.unwrap()).iter().all(|c| caps.contains_key(c)));
                 let got = engram_opening(&m, &rec, &seq, &index, &d, &caps, [1; 32]).unwrap();
                 assert_eq!(got, kit.open(&seed), "seed {s}");
                 let r = keryx_verifiable_inference::engram::verify_engram_point(&kit.tier, &kit.ctx, &kit.resp(), &seed, &got);
@@ -902,10 +1070,10 @@ mod tests {
     #[ignore]
     fn local_n_gram_tables_register_under_their_pinned_root() {
         let dir = std::path::PathBuf::from(std::env::var("KERYX_DSV41_DIR").unwrap());
-        let spec = crate::models::DEEPSEEK_V4_1_FLASH;
+        let spec = crate::models::DEEPSEEK_V4_1_FLASH_1214;
         let c = crate::models::companion(&spec).unwrap();
         let (body, table) = (dir.join("model.gguf"), dir.join(c.file));
-        let root = register_engram(body.to_str().unwrap(), table.to_str().unwrap(), spec.model_id).unwrap();
+        let root = register_engram(body.to_str().unwrap(), table.to_str().unwrap(), spec.model_id, c.token_map_arch).unwrap();
         assert_eq!(root, c.root);
         assert!(crate::pom::table_index(&c.root).is_some());
         let map = crate::gguf::read_i32_array(&mut std::fs::File::open(&body).unwrap(), "deepseek41.engram.token_map").unwrap().unwrap();

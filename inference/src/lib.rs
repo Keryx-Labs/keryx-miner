@@ -13,19 +13,22 @@ pub mod private;
 pub mod task;
 
 pub use ai_payload::{
-    AiRequestPayload, AiResponder, AiResponsePayload, AiChallengePayload, TraceCommitment,
-    AI_REQUEST_HEADER_LEN, MIN_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN,
+    AiRequestPart, AiRequestPayload, AiResponder, AiResponsePayload, AiChallengePayload, TraceCommitment,
+    AI_REQUEST_HEADER_LEN, MIN_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN, MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN, MAX_AI_REQUEST_PAYLOAD_LEN_H19,
+    MIN_AI_REQUEST_PRIORITY_FEE, INFERENCE_REWARD_TOKEN_STEP,
     AI_RESPONSE_PAYLOAD_LEN, AI_RESPONSE_PAYLOAD_V2_LEN,
-    AI_RESPONSE_EXT_PRIVATE_BODY, AI_RESPONSE_EXT_TRACE, AI_RESPONSE_TRACE_LEN, AI_RESPONSE_TRACE_TOKENS_LEN, AI_RESPONSE_EXT_HEADER_LEN, MAX_AI_RESPONSE_PRIVATE_BODY_LEN, MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H14,
+    AI_RESPONSE_EXT_PRIVATE_BODY, AI_RESPONSE_EXT_TRACE, AI_RESPONSE_TRACE_LEN, AI_RESPONSE_TRACE_TOKENS_LEN, AI_RESPONSE_EXT_HEADER_LEN, MAX_AI_RESPONSE_PRIVATE_BODY_LEN, MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H14, MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15,
     MIN_AI_RESPONSE_PAYLOAD_LEN, MAX_AI_RESPONSE_PAYLOAD_LEN,
     MIN_AI_CHALLENGE_PAYLOAD_LEN, MAX_AI_CHALLENGE_PAYLOAD_LEN,
-    SUBNETWORK_ID_AI_REQUEST_HEX, SUBNETWORK_ID_AI_RESPONSE_HEX, SUBNETWORK_ID_AI_CHALLENGE_HEX, SUBNETWORK_ID_AI_OPENING_HEX,
+    AI_REQUEST_PART_HEADER_LEN, PROMPT_PART_LEN, MAX_PROMPT_PARTS, MIN_AI_REQUEST_PART_PAYLOAD_LEN, MAX_AI_REQUEST_PART_PAYLOAD_LEN,
+    SUBNETWORK_ID_AI_REQUEST_HEX, SUBNETWORK_ID_AI_RESPONSE_HEX, SUBNETWORK_ID_AI_CHALLENGE_HEX, SUBNETWORK_ID_AI_OPENING_HEX, SUBNETWORK_ID_AI_REQUEST_PART_HEX,
+    INFERENCE_VAULT_SCRIPT,
 };
 pub use fraud_proof::{verify_fraud_proof, compute_ai_commitment, FraudProofResult, FRAUD_PROOF_LEN};
 pub use private::{
-    escrow_pubkey_of, max_private_prompt_len, open_request, open_response, seal_request, seal_request_with_rng, seal_response,
+    escrow_pubkey_of, max_private_prompt_len, max_private_prompt_len_h19, open_request, open_request_parts, open_response, part_hash, seal_request, seal_request_h19, seal_request_in_parts, seal_request_v1, seal_request_v1_with_rng, seal_request_with_rng, seal_response,
     seal_response_with_rng, OpenedRequest, PrivateError, PrivateRecipient, PrivateRequestEnvelope, PrivateRequestSecret, ResponseKey,
-    PrivateResponseEnvelope, MAX_PRIVATE_RECIPIENTS, PRIVATE_MAGIC, PRIVATE_VERSION,
+    PrivateResponseEnvelope, SplitPrompt, MAX_PRIVATE_RECIPIENTS, PRIVATE_MAGIC, PRIVATE_VERSION, PRIVATE_VERSION_SIZED, PRIVATE_VERSION_SPLIT,
 };
 
 pub use task::{InferenceResult, InferenceTask};

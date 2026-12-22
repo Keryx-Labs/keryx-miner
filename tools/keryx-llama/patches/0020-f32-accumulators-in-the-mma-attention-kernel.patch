@@ -1,0 +1,269 @@
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -11,6 +11,7 @@
+ // Device buffer for the log softmax mass of every row of `kqv` when its sequence leaves are
+ // traced, else null.
+ float * ggml_cuda_q8s_lse_target(const ggml_tensor * kqv, bool stream_k);
++bool    ggml_cuda_q8c_enabled();
+ 
+ // Log softmax mass of each row from the (max, sum) of its `parallel_blocks` parts.
+ static __global__ void flash_attn_lse_from_meta(const float2 * meta, const int parallel_blocks, const int64_t nrows, float * lse) {
+@@ -1536,6 +1537,7 @@
+     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
+ 
+     dim3 blocks_num;
++    bool use_stream_k = false;
+     if (stream_k) {
+         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
+         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+@@ -1557,11 +1559,13 @@
+         };
+ 
+         const int  max_blocks   = max_blocks_per_sm*nsm;
+-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
++        // a traced run keeps whole tiles: each block then holds the final log mass of its rows
++        use_stream_k = !ggml_cuda_q8c_enabled() && should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+ 
+         blocks_num.x = ntiles_dst;
+         blocks_num.y = 1;
+         blocks_num.z = 1;
++        parallel_blocks = 1; // no K/V split across gridDim.y
+ 
+         if(use_stream_k) {
+             const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
+@@ -1618,7 +1622,7 @@
+         }
+     }
+ 
+-    float * lse_out = ggml_cuda_q8s_lse_target(KQV, stream_k);
++    float * lse_out = ggml_cuda_q8s_lse_target(KQV, use_stream_k);
+     if (lse_out && parallel_blocks == 1) {
+         dst_tmp_meta.alloc(ggml_nrows(KQV));
+     }
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -850,7 +850,25 @@
+         }
+ 
+ #if defined(TURING_MMA_AVAILABLE)
+-        if constexpr (cols_per_warp == 8) {
++        if constexpr (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
++            if constexpr (cols_per_warp == 8) {
++#pragma unroll
++                for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        VKQ_C[i].x[l] *= KQ_max_scale[(l % 2)*(cols_per_thread - 1)];
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        VKQ_C[i].x[l] *= KQ_max_scale[((l / 2) % 2)*(cols_per_thread - 1)];
++                    }
++                }
++            }
++        } else if constexpr (cols_per_warp == 8) {
+             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[cols_per_thread - 1]);
+ #pragma unroll
+             for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
+@@ -1020,7 +1038,7 @@
+     using T_C_KQ  = tile<16, 16, float>; // column-major
+     using T_A_VKQ = tile<16,  8, half2>; // row-major
+     using T_B_VKQ = tile<16,  8, half2>; // column-major
+-    using T_C_VKQ = tile<16,  8, half2>; // column-major
++    using T_C_VKQ = tile<16, 16, float>; // column-major
+ };
+ // If there are only 8 columns, use thinner B tiles to avoid wasting compute:
+ template<int DKQ> struct mma_tile_sizes<DKQ, 8> {
+@@ -1029,7 +1047,7 @@
+     using T_C_KQ  = tile<16,  8, float>; // row-major
+     using T_A_VKQ = tile<16,  8, half2>; // row-major
+     using T_B_VKQ = tile< 8,  8, half2>; // column-major
+-    using T_C_VKQ = tile<16,  4, half2>; // row-major
++    using T_C_VKQ = tile<16,  8, float>; // row-major
+ };
+ // For very large head sizes, use thinner B tiles to reduce register pressure:
+ template<> struct mma_tile_sizes<256, 16> {
+@@ -1038,7 +1056,7 @@
+     using T_C_KQ  = tile<16,  8, float>; // row-major
+     using T_A_VKQ = tile<16,  8, half2>; // row-major
+     using T_B_VKQ = tile< 8,  8, half2>; // column-major
+-    using T_C_VKQ = tile<16,  4, half2>; // row-major
++    using T_C_VKQ = tile<16,  8, float>; // row-major
+ };
+ template<> struct mma_tile_sizes<512, 16> {
+     using T_A_KQ  = tile<16,  8, half2>; // row-major
+@@ -1046,7 +1064,7 @@
+     using T_C_KQ  = tile<16,  8, float>; // row-major
+     using T_A_VKQ = tile<16,  8, half2>; // row-major
+     using T_B_VKQ = tile< 8,  8, half2>; // column-major
+-    using T_C_VKQ = tile<16,  4, half2>; // row-major
++    using T_C_VKQ = tile<16,  8, float>; // row-major
+ };
+ template<> struct mma_tile_sizes<512, 32> {
+     using T_A_KQ  = tile<16,  8, half2>; // row-major
+@@ -1054,7 +1072,7 @@
+     using T_C_KQ  = tile<16,  8, float>; // row-major
+     using T_A_VKQ = tile<16,  8, half2>; // row-major
+     using T_B_VKQ = tile< 8,  8, half2>; // column-major
+-    using T_C_VKQ = tile<16,  4, half2>; // row-major
++    using T_C_VKQ = tile<16,  8, float>; // row-major
+ };
+ #elif defined(AMD_WMMA_AVAILABLE)
+ #ifdef RDNA3
+@@ -1239,7 +1257,8 @@
+ 
+     T_B_KQ    Q_B[(Q_in_reg ? DKQp/(2*T_B_KQ::J) : 1)];
+ #if defined(TURING_MMA_AVAILABLE)
+-    T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I : DVp/(2*T_C_VKQ::J)];
++    T_C_VKQ VKQ_C[cols_per_warp == 8 ? DVp/T_C_VKQ::I :
++        (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]> ? DVp/T_C_VKQ::J : DVp/(2*T_C_VKQ::J))];
+ #elif defined(AMD_WMMA_256B_AVAILABLE)
+     T_C_VKQ VKQ_C[DVp % 32 != 0      ? DVp/T_C_VKQ::J : DVp/(2*T_C_VKQ::J)];
+ #elif defined(AMD_MFMA_AVAILABLE)
+@@ -1490,7 +1509,25 @@
+         }
+ 
+ #if defined(TURING_MMA_AVAILABLE)
+-        if constexpr (cols_per_warp == 8) {
++        if constexpr (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
++            if constexpr (cols_per_warp == 8) {
++#pragma unroll
++                for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        VKQ_C[i].x[l] *= KQ_max_scale[(l % 2)*(cols_per_thread - 1)];
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
++#pragma unroll
++                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                        VKQ_C[i].x[l] *= KQ_max_scale[((l / 2) % 2)*(cols_per_thread - 1)];
++                    }
++                }
++            }
++        } else if constexpr (cols_per_warp == 8) {
+             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[cols_per_thread - 1]);
+ #pragma unroll
+             for (int i = 0; i < DVp/T_C_VKQ::I; ++i) {
+@@ -1552,9 +1589,26 @@
+     constexpr int tile_stride = nbatch_combine + 4;
+     static_assert((DVp/2) % nbatch_combine == 0, "bad nbatch_combine");
+ 
++    // Whole-tile blocks of a traced run: final KQ max and rowsum of each row, for its log mass.
++    auto write_row_meta = [&](const int jc, const float2 meta) {
++        const int j = jc / ncols2;
++        const int c = jc % ncols2;
++        if ((ncols1 > 1 && jt*ncols1 + j >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c >= gqa_ratio)) {
++            return;
++        }
++        dstk_fixup[(jt*ncols1 + j)*ne02 + c] = meta;
++    };
++#if defined(TURING_MMA_AVAILABLE)
++    // the f32 accumulator holds the same columns as the f16 one it replaces
++    using T_C_VKQ_meta = std::conditional_t<std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>,
++        tile<T_C_VKQ::I, T_C_VKQ::J/2, half2>, T_C_VKQ>;
++#else
++    using T_C_VKQ_meta = T_C_VKQ;
++#endif // defined(TURING_MMA_AVAILABLE)
++
+     if constexpr (cols_per_warp == 8) {
+-        const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ::J)) / T_C_VKQ::J; // jc combine write meta offset
+-        const int jc_cwm = threadIdx.y*(2*T_C_VKQ::J) + 2*T_C_VKQ::get_j(-1) + jc_cwmo; // jc combine write meta
++        const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ_meta::J)) / T_C_VKQ_meta::J; // jc combine write meta offset
++        const int jc_cwm = threadIdx.y*(2*T_C_VKQ_meta::J) + 2*T_C_VKQ_meta::get_j(-1) + jc_cwmo; // jc combine write meta
+         const float2 KQ_cmr = make_float2(KQ_max[jc_cwmo], KQ_rowsum[jc_cwmo]); // KQ combine max rowsum
+ 
+         if constexpr (swz) {
+@@ -1570,6 +1624,9 @@
+ 
+         if (np == 1) {
+             // No combination is needed, the meta data can be directly written from registers to VRAM.
++            if (!needs_fixup && !is_fixup && dstk_fixup && threadIdx.x < T_B_KQ::I) {
++                write_row_meta(jc_cwm, KQ_cmr);
++            }
+             if (needs_fixup && threadIdx.x < T_B_KQ::I) {
+                 float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+@@ -1584,7 +1641,7 @@
+         // KQ_cmr = KQ combine max rowsum
+         // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale.
+ #if defined(TURING_MMA_AVAILABLE)
+-        const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(threadIdx.x % 4);
++        const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ_meta::get_i(threadIdx.x % 4);
+         const float2 KQ_cmr = make_float2(KQ_max[threadIdx.x % cols_per_thread], KQ_rowsum[threadIdx.x % cols_per_thread]);
+         const bool thread_should_write = threadIdx.x % 4 < cols_per_thread;
+ #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+@@ -1609,6 +1666,9 @@
+ 
+         if (np == 1) {
+             // No combination is needed, the meta data can be directly written from registers to VRAM.
++            if (!needs_fixup && !is_fixup && dstk_fixup && thread_should_write) {
++                write_row_meta(jc_cwm, KQ_cmr);
++            }
+             if (needs_fixup && thread_should_write) {
+                 float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+@@ -1682,6 +1742,9 @@
+ 
+             // Combined KQ max + rowsum.
+             static_assert(cols_per_warp <= warp_size);
++            if (!needs_fixup && !is_fixup && dstk_fixup && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
++                write_row_meta((threadIdx.y/np)*cols_per_warp + threadIdx.x, make_float2(KQ_cmn, KQ_crs));
++            }
+             if (needs_fixup && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
+                 float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
+                 dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
+@@ -1695,7 +1758,19 @@
+ 
+ #pragma unroll
+     for (int k00 = 0; k00 < DVp/2; k00 += nbatch_combine) {
+-        if constexpr (cols_per_warp == 8) {
++        if constexpr (cols_per_warp == 8 && std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
++            half * tile_Q_h = (half *) tile_Q;
++#pragma unroll
++            for (int k1 = 0; k1 < nbatch_combine; k1 += T_C_VKQ::I/2) {
++#pragma unroll
++                for (int l = 0; l < T_C_VKQ::ne; ++l) {
++                    const int j = threadIdx.y*T_C_VKQ::J + T_C_VKQ::get_j(l);
++                    const int k = 2*k1 + T_C_VKQ::get_i(l);
++
++                    tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/(T_C_VKQ::I/2)].x[l];
++                }
++            }
++        } else if constexpr (cols_per_warp == 8) {
+             static_assert(std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>, "bad VKQ type");
+             const int jc_cwd = threadIdx.y*T_B_KQ::I + T_B_KQ::get_i(-1); // jc combine write data
+ #pragma unroll
+@@ -2002,8 +2077,10 @@
+         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+         if (kb0_start == 0) {
+             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
++            float2 * row_meta = dst_meta && gridDim.x == iter_j*iter_z_gqa*ne12*ne03 && gridDim.y == 1 ?
++                dst_meta + (int64_t(sequence)*ne01.z*ne02 + zt_Q) : nullptr;
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+-                (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
++                (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, row_meta, scale, slope, logit_softcap,
+                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -790,9 +790,10 @@
+         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+     }
+ 
+-    // the traced run keeps the f32 tile kernel
++    // the traced run takes the MMA kernel (f32 accumulators) where Turing tensor cores exist, else the f32 tile kernel
+     if (ggml_cuda_q8c_enabled()) {
+-        return BEST_FATTN_KERNEL_TILE;
++        return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72 ?
++            BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
+     }
+ 
+     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:

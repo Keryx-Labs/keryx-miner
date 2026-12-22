@@ -26,6 +26,8 @@ pub const MAX_AI_REQUEST_PAYLOAD_LEN: usize = 4_096;
 /// whole tier cohort plus the prompt. Leaves the standard-mass budget room for the inputs of any
 /// wallet.
 pub const MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN: usize = 65_536;
+/// Largest AiRequest payload from the H19 activation on.
+pub const MAX_AI_REQUEST_PAYLOAD_LEN_H19: usize = 131_072;
 
 /// Binary payload layout for `SUBNETWORK_ID_AI_RESPONSE` transactions:
 /// `[request_hash: 32] [challenge_window_end: 8 LE] [response_ipfs_cid: 34] [response_length: 4 LE]`
@@ -55,8 +57,10 @@ pub const AI_RESPONSE_TRACE_LEN: usize = 32 + 4 + 4 + 1;
 pub const AI_RESPONSE_TRACE_TOKENS_LEN: usize = AI_RESPONSE_TRACE_LEN + 32;
 /// `[ext_kind: 1] [ext_len: 4 LE]`.
 pub const AI_RESPONSE_EXT_HEADER_LEN: usize = 1 + 4;
-/// Largest inline body: a 4 096-token answer with its token ids and envelope overhead.
-pub const MAX_AI_RESPONSE_PRIVATE_BODY_LEN: usize = 48 * 1024;
+/// Largest inline body: a compressed 32 768-token answer with its token ids and envelope overhead.
+pub const MAX_AI_RESPONSE_PRIVATE_BODY_LEN: usize = 112 * 1024;
+/// Largest inline body before the H19 activation: a 4 096-token answer with its token ids.
+pub const MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15: usize = 48 * 1024;
 /// Largest inline body before `trace_chain_activation`.
 pub const MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H14: usize = 32 * 1024;
 pub const MIN_AI_RESPONSE_PAYLOAD_LEN: usize = AI_RESPONSE_PAYLOAD_LEN;
@@ -73,17 +77,61 @@ pub const MAX_AI_RESPONSE_PAYLOAD_LEN: usize = AI_RESPONSE_PAYLOAD_V2_LEN
 pub const MIN_AI_CHALLENGE_PAYLOAD_LEN: usize = 74;
 pub const MAX_AI_CHALLENGE_PAYLOAD_LEN: usize = 32_768;
 
+/// Binary payload layout for `SUBNETWORK_ID_AI_REQUEST_PART` transactions:
+/// `[request_txid: 32] [index: 1] [data: 1..=PROMPT_PART_LEN]`
+/// `data` is slice `index` of the sealed prompt of a request sent in parts.
+pub const AI_REQUEST_PART_HEADER_LEN: usize = 32 + 1;
+/// Sealed prompt bytes of every part but the last, which may be shorter.
+pub const PROMPT_PART_LEN: usize = 32 * 1024;
+/// Parts the format allows.
+pub const MAX_PROMPT_PARTS: usize = 64;
+pub const MIN_AI_REQUEST_PART_PAYLOAD_LEN: usize = AI_REQUEST_PART_HEADER_LEN + 1;
+pub const MAX_AI_REQUEST_PART_PAYLOAD_LEN: usize = AI_REQUEST_PART_HEADER_LEN + PROMPT_PART_LEN;
+
 /// Hex-encoded subnetwork IDs as returned by the keryxd gRPC API.
 /// Used by the miner to filter transactions from block templates.
 pub const SUBNETWORK_ID_AI_REQUEST_HEX: &str = "0300000000000000000000000000000000000000";
 pub const SUBNETWORK_ID_AI_RESPONSE_HEX: &str = "0400000000000000000000000000000000000000";
 pub const SUBNETWORK_ID_AI_CHALLENGE_HEX: &str = "0500000000000000000000000000000000000000";
+/// Subnetwork of the trace openings a miner sends.
 pub const SUBNETWORK_ID_AI_OPENING_HEX: &str = "0600000000000000000000000000000000000000";
+pub const SUBNETWORK_ID_AI_REQUEST_PART_HEX: &str = "0700000000000000000000000000000000000000";
 
 /// Canonical keyless reward-vault script of a routed AiRequest (`OP_RETURN "aivault"`):
 /// provably unspendable, so the vaulted amount burns unless a coinbase mints it to the
 /// first accepted responder.
 pub const INFERENCE_VAULT_SCRIPT: [u8; 9] = [0x6a, 0x07, b'a', b'i', b'v', b'a', b'u', b'l', b't'];
+
+/// Payload of a `SUBNETWORK_ID_AI_REQUEST_PART` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiRequestPart {
+    /// Transaction id of the request the part belongs to.
+    pub request_txid: [u8; 32],
+    pub index: u8,
+    pub data: Vec<u8>,
+}
+
+impl AiRequestPart {
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AI_REQUEST_PART_HEADER_LEN + self.data.len());
+        out.extend_from_slice(&self.request_txid);
+        out.push(self.index);
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn deserialize(payload: &[u8]) -> Option<Self> {
+        if payload.len() < MIN_AI_REQUEST_PART_PAYLOAD_LEN || payload.len() > MAX_AI_REQUEST_PART_PAYLOAD_LEN {
+            return None;
+        }
+        let index = payload[32];
+        ((index as usize) < MAX_PROMPT_PARTS).then(|| Self {
+            request_txid: payload[..32].try_into().unwrap(),
+            index,
+            data: payload[AI_REQUEST_PART_HEADER_LEN..].to_vec(),
+        })
+    }
+}
 
 /// Payload of a `SUBNETWORK_ID_AI_REQUEST` transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +187,7 @@ impl AiRequestPayload {
     }
 
     pub fn deserialize(data: &[u8]) -> Option<Self> {
-        if data.len() < MIN_AI_REQUEST_PAYLOAD_LEN || data.len() > MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN {
+        if data.len() < MIN_AI_REQUEST_PAYLOAD_LEN || data.len() > MAX_AI_REQUEST_PAYLOAD_LEN_H19 {
             return None;
         }
         let model_id: [u8; 32] = data[0..32].try_into().ok()?;
@@ -666,8 +714,8 @@ mod tests {
     #[test]
     fn ai_request_rejects_oversized() {
         assert!(AiRequestPayload::deserialize(&vec![0u8; MAX_AI_REQUEST_PAYLOAD_LEN + 1]).is_some());
-        assert!(AiRequestPayload::deserialize(&vec![0u8; MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN]).is_some());
-        let huge = vec![0u8; MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN + 1];
+        assert!(AiRequestPayload::deserialize(&vec![0u8; MAX_AI_REQUEST_PAYLOAD_LEN_H19]).is_some());
+        let huge = vec![0u8; MAX_AI_REQUEST_PAYLOAD_LEN_H19 + 1];
         assert!(AiRequestPayload::deserialize(&huge).is_none());
     }
 

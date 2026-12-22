@@ -211,7 +211,7 @@ impl Tier {
                 moe: None,
                 attn: None,
                 recur: None,
-            hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, });
+            hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, });
             entries.push(e);
         }
 
@@ -241,7 +241,7 @@ impl Tier {
     }
 
     pub fn chain_ctx(&self) -> ChainCtx {
-        ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: N_LAYERS as u32,
             layer_base: LAYERS as u32,
             embd_entry: EMBD as u32,
@@ -662,7 +662,7 @@ mod tests {
                     LinkOpening::Token { .. } => 1,
                     LinkOpening::Norm { .. } => 2,
                     LinkOpening::Source { .. } | LinkOpening::Gated { .. } => 3,
-                    LinkOpening::HcIn { .. } | LinkOpening::HcPre { .. } | LinkOpening::Engram { .. } | LinkOpening::Mix { .. } => 4,
+                    _ => 4,
                 };
                 links[kind] += 1;
                 verify_chain_point(&tc, &cc, &rc, &seed, i, &p, tok, &link, None).unwrap_or_else(|e| panic!("seed {s} point {i}: {e:?}"));
@@ -1064,7 +1064,7 @@ mod head_link_tests {
             n_entries: NP,
             n_products: NP,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 3, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 3, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
         let x0 = q8_1_row(&(0..D).map(|i| (((i * 7) % 23) as f64 * 0.01 - 0.1) * if i / 32 == 3 { spike } else { 1.0 }).collect::<Vec<_>>());
         let y0 = dot_rows(&weights[0], 0..NH * STRIDE, &x0);
         let off = if shift { 32 } else { 0 };
@@ -1238,7 +1238,7 @@ mod head_link_tests {
             n_entries: 4,
             n_products: 4,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
         let x0 = q8_1_row(&(0..D).map(|i| ((i * 7) % 23) as f64 * 0.01 - 0.1).collect::<Vec<_>>());
         let y0 = dot_rows(&weights[0], 0..NH * STRIDE, &x0);
         let xs: Vec<Vec<u8>> = (0..NH).map(|h| q8_1_row(&y0[h * STRIDE..h * STRIDE + D].iter().map(|&a| a as f64).collect::<Vec<_>>())).collect();
@@ -1405,7 +1405,7 @@ mod normed_link_tests {
             n_entries: entries.len() as u64,
             n_products: NP,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 3, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 3, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
         let x0 = q8_1_row(&(0..D).map(|i| ((i * 7) % 23) as f64 * 0.01 - 0.1).collect::<Vec<_>>());
         let y0 = dot_rows(&weights[0], D, &x0);
         let mut h: Vec<f64> = y0.iter().map(|&a| a as f64).collect();
@@ -1599,7 +1599,7 @@ mod hc_head_tests {
             n_entries: entries.len() as u64,
             n_products: NP,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 2, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 2, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0, n_recur: 0, seq_heads: 0 };
         let streams: Vec<f32> = (0..NHC * D).map(|i| ((i * 13) % 29) as f32 * 0.07 - 1.0 + (i / D) as f32 * 0.3).collect();
         let mut h: Vec<f64> = match fault {
             Fault::FirstStream => streams[..D].iter().map(|&a| a as f64).collect(),
@@ -1790,7 +1790,7 @@ mod moe_tests {
             entry("blk.0.ffn_norm.weight", manifest::ROLE_NORM, D, 1, 1, norm_off, 4 * D, 4 * D, Chain::None),
             entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, 0, 0, Chain::Layer(LayerLinks {
                 layer: 0, proj: 0, down: 2, post_attn: none, post_ffn: none, scale: none, moe: Some(moe), attn: None, recur: None,
-            hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })),
+            hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })),
         ];
         let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
         let tier = TierCtx {
@@ -1800,7 +1800,7 @@ mod moe_tests {
             n_entries: entries.len() as u64,
             n_products: 4,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 7, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: batch > 1, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 7, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: batch > 1, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
 
         let r = vecf(3, D, 2.0);
         let x = chain::rms_norm(&r, &norm, EPS);
@@ -2231,14 +2231,14 @@ mod attn_tests {
 
     /// Log mass leaf of each key/value head: per position, the log mass of each query head of the
     /// group over the attended positions.
-    fn lse_leaves(g: usize, scale: f64, attended: impl Fn(usize) -> std::ops::RangeInclusive<usize>, queries: &[Vec<Vec<f64>>], keys: &[Vec<Vec<f32>>], values: &[Vec<Vec<f32>>]) -> Vec<Vec<u8>> {
+    fn lse_leaves<I: IntoIterator<Item = usize>>(g: usize, scale: f64, attended: impl Fn(usize) -> I, queries: &[Vec<Vec<f64>>], keys: &[Vec<Vec<f32>>], values: &[Vec<Vec<f32>>]) -> Vec<Vec<u8>> {
         let n_kv = keys[0].len();
         (0..n_kv)
             .map(|kv| {
                 (0..queries.len())
                     .flat_map(|t| {
-                        let ks: Vec<Vec<f32>> = attended(t).map(|p| keys[p][kv].clone()).collect();
-                        let vs: Vec<Vec<f32>> = attended(t).map(|p| values[p][kv].clone()).collect();
+                        let ks: Vec<Vec<f32>> = attended(t).into_iter().map(|p| keys[p][kv].clone()).collect();
+                        let vs: Vec<Vec<f32>> = attended(t).into_iter().map(|p| values[p][kv].clone()).collect();
                         (0..g).flat_map(move |qi| {
                             let p = crate::attn::partial(crate::attn::Arith::Exact, &queries[t][kv * g + qi], scale, &ks, &vs).unwrap();
                             (crate::attn_blocks::lse(&p) as f32).to_le_bytes()
@@ -2357,12 +2357,38 @@ mod attn_tests {
         mixed: bool,
         /// The output is committed without its gate.
         skip_gate: bool,
+        /// The query attends the cells an indexer selects.
+        sparse: bool,
+        /// Output and log mass of attention over every earlier cell.
+        dense_out: bool,
     }
 
-    const GLM: Cfg = Cfg { zero_out: false, forge_cache: false, qk_norm: false, v_norm: false, freqs: false, swa: false, shared_kv: false, gated: false, mixed: false, skip_gate: false };
+    const GLM: Cfg = Cfg { zero_out: false, forge_cache: false, qk_norm: false, v_norm: false, freqs: false, swa: false, shared_kv: false, gated: false, mixed: false, skip_gate: false, sparse: false, dense_out: false };
     const GEMMA_SWA: Cfg = Cfg { qk_norm: true, v_norm: true, freqs: true, swa: true, ..GLM };
     const GEMMA_GLOBAL: Cfg = Cfg { qk_norm: true, v_norm: true, freqs: true, shared_kv: true, ..GLM };
     const QWEN: Cfg = Cfg { qk_norm: true, gated: true, mixed: true, ..GLM };
+    const QWEN4: Cfg = Cfg { sparse: true, ..QWEN };
+
+    const QSA: manifest::DsaLinks = manifest::DsaLinks {
+        sel: 0, kpool: 3, n_top: 1, tail: 1, iq: 0, ik: 1, ig: manifest::NONE, w: manifest::NONE, k_norm: 0, k_bias: manifest::NONE, ape: manifest::NONE,
+        k_eps: 0, mean: Some(manifest::MeanPool { q_norm: 0, n_rot: 0, rope_base: 0 }),
+    };
+
+    /// Selection leaf of `t`: the first pool.
+    fn first_pool(t: usize) -> Vec<u8> {
+        [0u32, if t + 1 >= QSA.kpool as usize { 0 } else { u32::MAX }].iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Cells of `[start, t]` the query at `t` attends, from the first of the window.
+    fn attended(c: Cfg, t: usize) -> Vec<bool> {
+        if c.sparse { chain::dsa_attended(&QSA, t as u64, &first_pool(t)).unwrap() } else { vec![true; t + 1 - window_start(c, t)] }
+    }
+
+    /// Cells the output of `t` is computed over.
+    fn read_cells(c: Cfg, t: usize) -> Vec<usize> {
+        let st = window_start(c, t);
+        (st..=t).filter(|&p| c.dense_out || attended(c, t)[p - st]).collect()
+    }
 
     fn shape(c: Cfg) -> AttnShape {
         let rope_kind = if c.qk_norm { ROPE_NEOX } else { ROPE_NORM };
@@ -2447,11 +2473,11 @@ mod attn_tests {
         if c.mixed {
             entries.push(entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, Chain::Layer(LayerLinks {
                 layer: 0, proj: none, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: None, recur: None,
-            hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })));
+            hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })));
         }
         entries.push(entry(&format!("blk.{al}"), manifest::ROLE_LAYER, 0, 0, 0, 0, Chain::Layer(LayerLinks {
             layer: al, proj: 3, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: Some(attn), recur: None,
-        hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })));
+        hc: None, hcg: None, dsa: c.sparse.then_some(QSA), comp: None, engram: None, looped: None, rel: None, split: None, })));
         if c.qk_norm {
             entries.push(entry("blk.0.attn_q_norm.weight", manifest::ROLE_NORM, HD, 1, offs[0], 4 * HD, Chain::None));
             entries.push(entry("blk.0.attn_k_norm.weight", manifest::ROLE_NORM, HD, 1, offs[1], 4 * HD, Chain::None));
@@ -2467,7 +2493,7 @@ mod attn_tests {
             n_entries: entries.len() as u64,
             n_products: NP,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: nl as u32, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: NKV as u32 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: c.sparse as u32, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: nl as u32, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: NKV as u32 };
         let prep = Prep {
             q_norm: c.qk_norm.then_some(&q_norm[..]),
             k_norm: c.qk_norm.then_some(&k_norm[..]),
@@ -2475,7 +2501,7 @@ mod attn_tests {
             freqs: c.freqs.then_some(&freqs[..]),
             eps: EPS,
         };
-        let n_leaves = n_pos_leaves(NP, nl as u64, 0) as usize;
+        let n_leaves = n_pos_leaves(NP, nl as u64, 0) as usize + c.sparse as usize;
         let qg_proj: Vec<Vec<f32>> = (0..N_POS).map(|t| vals(100 + t as u64, QD * qw)).collect();
         let split = |qg: &[f32]| -> (Vec<f32>, Vec<f32>) {
             let (mut q, mut g) = (Vec::new(), Vec::new());
@@ -2502,11 +2528,11 @@ mod attn_tests {
         let mut positions = Vec::new();
         for t in 0..N_POS {
             let mut out = Vec::new();
-            let st = window_start(c, t);
+            let cells = read_cells(c, t);
             let (q_proj, gate) = split(&qg_proj[t]);
             for kv in 0..NKV {
-                let keys: Vec<Vec<f32>> = (st..=t).map(|p| deq(&kcache[p][kv])).collect();
-                let values: Vec<Vec<f32>> = (st..=t).map(|p| deq(&vcache[p][kv])).collect();
+                let keys: Vec<Vec<f32>> = cells.iter().map(|&p| deq(&kcache[p][kv])).collect();
+                let values: Vec<Vec<f32>> = cells.iter().map(|&p| deq(&vcache[p][kv])).collect();
                 let mut g = group_output(&shape(c), &prep, &q_proj, kv, t as u64, &keys, &values).unwrap();
                 if c.gated && !c.skip_gate {
                     let gs = NH / NKV * HD;
@@ -2519,6 +2545,9 @@ mod attn_tests {
             leaves[3] = k_proj[t].iter().flat_map(|a| a.to_le_bytes()).collect();
             leaves[5] = v_proj[t].iter().flat_map(|a| a.to_le_bytes()).collect();
             leaves[6] = q8_1_row(&if c.zero_out { vec![0.0; QD] } else { out });
+            if c.sparse {
+                leaves[chain::sel_leaf(NP, nl as u64, 0, 0) as usize] = first_pool(t);
+            }
             leaves[n_leaves - 1] = chain::meta(t as u32, N_POS as u32, 7).to_vec();
             let hashes: Vec<Hash> = leaves.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
             positions.push(Position { tok: 7, leaves, hashes });
@@ -2528,7 +2557,7 @@ mod attn_tests {
         let queries: Vec<Vec<Vec<f64>>> = (0..N_POS).map(|t| (0..NH).map(|h| prep.query(&shape(c), &split(&qg_proj[t]).0[h * HD..(h + 1) * HD], t as u64)).collect()).collect();
         let keys: Vec<Vec<Vec<f32>>> = kcache.iter().map(|p| p.iter().map(|r| deq(r)).collect()).collect();
         let values: Vec<Vec<Vec<f32>>> = vcache.iter().map(|p| p.iter().map(|r| deq(r)).collect()).collect();
-        let masses = lse_leaves(NH / NKV, KQ as f64, |t| window_start(c, t)..=t, &queries, &keys, &values);
+        let masses = lse_leaves(NH / NKV, KQ as f64, |t| read_cells(c, t), &queries, &keys, &values);
         let seq = Seq::new(NKV, &kcache, Some(&vcache), &masses);
         At { cfg: c, weights, chunk_leaves, entries, entry_leaves, tier, ctx, positions, pos_roots, pos_root, seq, queries, keys, values }
     }
@@ -2551,6 +2580,12 @@ mod attn_tests {
 
         fn resp(&self) -> ResponseCtx {
             ResponseCtx { trace_root: seq::trace_root(&self.pos_root, &self.seq.root), n_prompt: N_POS as u32, n_pos: N_POS as u32 }
+        }
+
+        fn sel(&self, t: usize) -> Option<crate::opening::SelOpening> {
+            let i = chain::sel_leaf(NP, self.ctx.n_layers as u64, 0, 0) as usize;
+            let pos = &self.positions[t];
+            self.cfg.sparse.then(|| crate::opening::SelOpening { bytes: pos.leaves[i].clone(), leaf_path: b3_path(&pos.hashes, i), pos_path: b3_path(&self.pos_roots, t) })
         }
 
         /// Spans of the key and value caches of head `kv` over positions `[p0, p1)`.
@@ -2591,6 +2626,7 @@ mod attn_tests {
                 anchor_v: if self.cfg.shared_kv { Vec::new() } else { vec![leaf_chunk(&self.positions[ps], 5, 0)] },
                 absorb: Vec::new(),
                 lse,
+                sel: self.sel(t),
                 ..Default::default()
             }
         }
@@ -2614,7 +2650,8 @@ mod attn_tests {
             let kv = d[2] % NKV as u64;
             let g = (NH / NKV) as u64;
             let qh = (kv * g + d[2] / NKV as u64 % g) as usize;
-            let tree = self.tree(t);
+            let keep = attended(self.cfg, t);
+            let tree = crate::attn_blocks::PrunedTree { tree: self.tree(t), keep: &keep };
             let whole = self.open(seed);
             if tree.depth() == 0 {
                 return whole;
@@ -2631,6 +2668,7 @@ mod attn_tests {
                 path: path.to_vec(),
                 parent,
                 parent_path,
+                sel: whole.sel.clone(),
                 ..Default::default()
             };
             if path.len() as u32 == tree.depth() {
@@ -2653,7 +2691,7 @@ mod attn_tests {
             let st = window_start(self.cfg, t);
             let keys: Vec<Vec<f32>> = (st..=t).map(|p| self.keys[p][kv as usize].clone()).collect();
             let values: Vec<Vec<f32>> = (st..=t).map(|p| self.values[p][kv as usize].clone()).collect();
-            let partials = pick_partials(&self.queries[t][qh], KQ as f64, &keys, &values, st as u64, &tree, path, |_| true).unwrap();
+            let partials = crate::attn_blocks::pick_pruned_partials(&self.queries[t][qh], KQ as f64, &keys, &values, st as u64, &tree, path, |_| true).unwrap();
             if path.is_empty() {
                 AttnOpening { q_entry: whole.q_entry, o_entry: whole.o_entry, pos_path: whole.pos_path, q: whole.q, out: whole.out, partials, lse: whole.lse, ..base }
             } else {
@@ -2677,6 +2715,26 @@ mod attn_tests {
             let deepest = seeds().map(|s| a.walk(&s).unwrap_or_else(|e| panic!("{e:?}"))).max().unwrap();
             assert_eq!(deepest, 2);
         }
+    }
+
+    #[test]
+    fn a_per_head_layer_reads_the_selected_cells_only() {
+        let holes = |s: &Hash| attended(QWEN4, (draw::point(s, ATTN_POINT)[0] % N_POS as u64) as usize).contains(&false);
+        assert!(seeds().any(|s| holes(&s)));
+        for budget in [None, Some(SMALL_BUDGET)] {
+            if let Some(b) = budget {
+                set_test_budget(b);
+            }
+            let a = build(Cfg { dense_out: true, ..QWEN4 });
+            for s in seeds() {
+                let r = a.walk(&s).map(|_| ()).map_err(|e| e.1);
+                assert_eq!(r, if holes(&s) { Err(Fail::Mismatch) } else { Ok(()) });
+            }
+        }
+        let a = build(QWEN4);
+        let s = seeds().find(|s| holes(s)).unwrap();
+        let op = AttnOpening { sel: None, ..a.open(&s) };
+        assert_eq!(verify_attn_phase(&a.tier, &a.ctx, &a.resp(), &s, &[], None, &op).err(), Some(Fail::Shape));
     }
 
     #[test]
@@ -2810,7 +2868,7 @@ mod attn_tests {
         }
     }
 
-    const ALL: [Cfg; 4] = [GLM, GEMMA_SWA, GEMMA_GLOBAL, QWEN];
+    const ALL: [Cfg; 5] = [GLM, GEMMA_SWA, GEMMA_GLOBAL, QWEN, QWEN4];
 
     #[test]
     fn an_honest_attention_point_passes() {
@@ -2997,7 +3055,7 @@ mod attn_tests {
                 entry("blk.0.attn_output.weight", manifest::ROLE_PRODUCT, NH * VD, 512, 0, 0, Chain::None),
                 entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, Chain::Layer(LayerLinks {
                     layer: 0, proj: 4, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: Some(attn), recur: None,
-                hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })),
+                hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, })),
                 entry("blk.0.attn_kv_a_norm.weight", manifest::ROLE_NORM, R, 1, 0, 4 * R, Chain::None),
             ];
             let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
@@ -3008,7 +3066,7 @@ mod attn_tests {
                 n_entries: entries.len() as u64,
                 n_products: NP,
             };
-            let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 5, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
+            let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 5, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
             let n_leaves = n_pos_leaves(NP, 1, 0) as usize;
             let q: Vec<Vec<f32>> = (0..N_POS).map(|t| vals(100 + t as u64, NH * QW)).collect();
             let kv_a: Vec<Vec<f32>> = (0..N_POS).map(|p| vals(200 + p as u64, HD)).collect();
@@ -3320,7 +3378,7 @@ mod attn_tests {
         const VD: usize = 32;
         const NP: u64 = 5;
         const KQ: f32 = 0.0625;
-        const DSA: DsaLinks = DsaLinks { sel: 0, kpool: 3, n_top: 1, tail: 1, iq: 0, ik: 0, ig: 0, w: 0, k_norm: 0, k_bias: 0, ape: 0, k_eps: 0 };
+        const DSA: DsaLinks = DsaLinks { sel: 0, kpool: 3, n_top: 1, tail: 1, iq: 0, ik: 0, ig: 0, w: 0, k_norm: 0, k_bias: 0, ape: 0, k_eps: 0, mean: None };
         const SEL: usize = sel_leaf(NP, 1, 0, 0) as usize;
         const SMALL_BUDGET: usize = 2 * partial_len(R);
 
@@ -3385,7 +3443,7 @@ mod attn_tests {
                 entry("blk.0.attn_output.weight", manifest::ROLE_PRODUCT, NH * VD, 512, 0, 0, Chain::None),
                 entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, Chain::Layer(LayerLinks {
                     layer: 0, proj: 4, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: Some(attn), recur: None,
-                    hc: None, dsa: Some(DSA), comp: None, engram: None, looped: None, rel: None, split: None })),
+                    hc: None, hcg: None, dsa: Some(DSA), comp: None, engram: None, looped: None, rel: None, split: None })),
                 entry("blk.0.attn_kv_a_norm.weight", manifest::ROLE_NORM, R, 1, 0, 4 * R, Chain::None),
             ];
             let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
@@ -3396,7 +3454,7 @@ mod attn_tests {
                 n_entries: entries.len() as u64,
                 n_products: NP,
             };
-            let ctx = ChainCtx { recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 5, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
+            let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 5, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
             let n_leaves = n_pos_leaves(NP, 1, 0) as usize + 1;
             let q: Vec<Vec<f32>> = (0..N_POS).map(|t| vals(100 + t as u64, NH * QW)).collect();
             let kv_a: Vec<Vec<f32>> = (0..N_POS).map(|p| vals(200 + p as u64, R)).collect();
@@ -3601,7 +3659,7 @@ mod attn_tests {
         const NP: u64 = 4;
         const NPOS: usize = 20;
         const KEPS: f32 = 1e-6;
-        const DSA: DsaLinks = DsaLinks { sel: 0, kpool: KP as u32, n_top: NTOP as u32, tail: 0, iq: 0, ik: 1, ig: 2, w: 3, k_norm: 5, k_bias: 6, ape: 7, k_eps: KEPS.to_bits() };
+        const DSA: DsaLinks = DsaLinks { sel: 0, kpool: KP as u32, n_top: NTOP as u32, tail: 0, iq: 0, ik: 1, ig: 2, w: 3, k_norm: 5, k_bias: 6, ape: 7, k_eps: KEPS.to_bits(), mean: None };
         const SEL: usize = sel_leaf(NP, 1, 0, 0) as usize;
 
         /// How the committed selection departs from the top-k.
@@ -3677,7 +3735,7 @@ mod attn_tests {
                 entry("blk.0.indexer.proj.weight", manifest::ROLE_PRODUCT, 64, NHI, 0, 0, Chain::None),
                 entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, Chain::Layer(LayerLinks {
                     layer: 0, proj: 3, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: Some(attn), recur: None,
-                    hc: None, dsa: Some(DSA), comp: None, engram: None, looped: None, rel: None, split: None })),
+                    hc: None, hcg: None, dsa: Some(DSA), comp: None, engram: None, looped: None, rel: None, split: None })),
                 entry("blk.0.indexer.k_norm.weight", manifest::ROLE_NORM, DK, 1, 0, 4 * DK, Chain::None),
                 entry("blk.0.indexer.k_norm.bias", manifest::ROLE_NORM, DK, 1, 4 * DK, 4 * DK, Chain::None),
                 entry("blk.0.indexer_compressor_ape.weight", manifest::ROLE_NORM, KP * DK, 1, 8 * DK, 4 * KP * DK, Chain::None),
@@ -3690,7 +3748,7 @@ mod attn_tests {
                 n_entries: entries.len() as u64,
                 n_products: NP,
             };
-            let ctx = ChainCtx { recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
+            let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 1, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 4, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 1, n_recur: 0, seq_heads: 1 };
             let iq: Vec<Vec<f32>> = (0..NPOS).map(|t| vals(400 + t as u64, NHI * DK)).collect();
             let ik: Vec<Vec<f32>> = (0..NPOS).map(|t| vals(500 + t as u64, DK).iter().map(|x| 3.0 * x).collect()).collect();
             let ig: Vec<Vec<f32>> = (0..NPOS).map(|t| vals(600 + t as u64, DK)).collect();
@@ -3867,7 +3925,7 @@ mod attn_tests {
             let mut op = a.open(&s);
             op.members.clear();
             assert_eq!(verify_sel_point(&a.tier, &a.ctx, &resp, &s, &op), Ok(()));
-            assert_eq!(verify_sel_point(&a.tier, &ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, ..a.ctx }, &resp, &s, &op), Err(Fail::Unsupported));
+            assert_eq!(verify_sel_point(&a.tier, &ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, ..a.ctx }, &resp, &s, &op), Err(Fail::Unsupported));
         }
     }
 }
@@ -3928,6 +3986,10 @@ mod recur_tests {
         growing_decay: bool,
         /// A huge value at the first position, the recurrence following it.
         huge_v: bool,
+        /// Merged products and a sigmoid output gate (`RECUR_GDA_PACKED`).
+        packed: bool,
+        /// The output gate of the other recurrent kinds.
+        other_gate: bool,
     }
 
     struct Rt {
@@ -3980,11 +4042,14 @@ mod recur_tests {
         // Products: query/key/value sources, beta, decay, gate, output projection.
         let names: Vec<(&str, usize)> = if kda {
             vec![("attn_q", NV * HD), ("attn_k", NV * HD), ("attn_v", NV * HD), ("ssm_beta", NV), ("ssm_f_b", NV * HD), ("ssm_g_b", NV * HD), ("attn_output", 512)]
+        } else if cfg.packed {
+            vec![("attn_qkv_gate", qkv_m + NV * HD), ("ssm_beta_alpha", 2 * NV), ("ssm_out", 512)]
         } else {
             vec![("attn_qkv", qkv_m), ("ssm_beta", NV), ("ssm_alpha", NV), ("attn_gate", NV * HD), ("ssm_out", 512)]
         };
         let np = names.len();
-        let (src, beta_r, decay_r, gate_r, out_r) = if kda { ([0, 1, 2], 3, 4, 5, 6) } else { ([0, 0, 0], 1, 2, 3, 4) };
+        let (src, beta_r, decay_r, gate_r, out_r) = if kda { ([0, 1, 2], 3, 4, 5, 6) } else if cfg.packed { ([0, 0, 0], 1, 1, 0, 2) } else { ([0, 0, 0], 1, 2, 3, 4) };
+        let (decay_at, gate_at) = if cfg.packed { (NV, qkv_m) } else { (0, 0) };
         let conv_n = if kda { NV * HD } else { qkv_m };
         let mut wv: Vec<(String, Vec<f32>)> = Vec::new();
         let n_conv = if kda { 3 } else { 1 };
@@ -4006,7 +4071,7 @@ mod recur_tests {
         let links = RecurLinks {
             kind: if cfg.positive {
                 if cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else { manifest::RECUR_KDA_BOUNDED_POS }
-            } else if cfg.bounded != cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else if kda { RECUR_KDA } else { RECUR_GDA },
+            } else if cfg.bounded != cfg.other_kind { manifest::RECUR_KDA_BOUNDED } else if kda { RECUR_KDA } else if cfg.packed { manifest::RECUR_GDA_PACKED } else { RECUR_GDA },
             slot: 0,
             n_v_heads: NV as u32,
             n_k_heads: nk as u32,
@@ -4033,7 +4098,7 @@ mod recur_tests {
         let mut layer = Entry::parse(&entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0)).unwrap().0;
         layer.chain = Chain::Layer(LayerLinks {
             layer: 0, proj: out_r, down: none, post_attn: none, post_ffn: none, scale: none, moe: None, attn: None, recur: Some(links),
-        hc: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, });
+        hc: None, hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None, });
         let mut lb = serialize(&layer);
         lb.extend_from_slice(&manifest::chain_bytes(&layer.chain));
         entries.push(lb);
@@ -4055,7 +4120,7 @@ mod recur_tests {
             n_entries: entries.len() as u64,
             n_products: np as u64,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: 1, layer_base: np as u32, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: 0, n_attn: 0,
             n_recur: 1, seq_heads: NV as u32,
         };
@@ -4093,7 +4158,7 @@ mod recur_tests {
                 l2(&mut k);
                 let beta = if cfg.big_beta && t == 0 { 4.0 } else { sig(y_t[beta_r as usize][h] as f64) };
                 let mut g: Vec<f64> = (0..gw).map(|i| {
-                    let x = y_t[decay_r as usize][h * gw + i] as f64 + if cfg.fused_dt { 0.0 } else { dt[h * gw + i] as f64 };
+                    let x = y_t[decay_r as usize][decay_at + h * gw + i] as f64 + if cfg.fused_dt { 0.0 } else { dt[h * gw + i] as f64 };
                     if cfg.positive {
                         manifest::KDA_GATE_LOWER_BOUND * sig(x * a[h] as f64)
                     } else if cfg.bounded {
@@ -4135,8 +4200,8 @@ mod recur_tests {
                 let ms = o.iter().map(|x| x * x).sum::<f64>() / HD as f64;
                 let rn = 1.0 / libm::sqrt(ms + EPS);
                 for i in 0..HD {
-                    let z = ys[t][gate_r as usize][h * HD + i] as f64;
-                    let act = if kda { sig(z) } else { z * sig(z) };
+                    let z = ys[t][gate_r as usize][gate_at + h * HD + i] as f64;
+                    let act = if (kda || cfg.packed) != cfg.other_gate { sig(z) } else { z * sig(z) };
                     y_all.push(o[i] * rn * norm[i] as f64 * act);
                 }
             }
@@ -4203,6 +4268,7 @@ mod recur_tests {
         fn open(&self, seed: &Hash) -> RecurOpening {
             let l = self.links;
             let (kda, nk, hd) = (self.cfg.kda, l.n_k_heads as usize, HD);
+            let at = l.outputs().unwrap();
             let d = draw::point(seed, RECUR_POINT);
             let h = (d[2] % NV as u64) as usize;
             let hk = h % nk;
@@ -4247,8 +4313,8 @@ mod recur_tests {
                 end_rows: if e - c == IV { rows(s + 1) } else { SeqSpan::default() },
                 taps,
                 beta: leaf_chunk(pos, 2 * l.beta as u64 + 1, chunk_of(h)),
-                decay: leaf_chunk(pos, 2 * l.decay as u64 + 1, chunk_of(h * gw)),
-                gate: leaf_chunk(pos, 2 * l.gate as u64 + 1, chunk_of(h * hd)),
+                decay: leaf_chunk(pos, 2 * l.decay as u64 + 1, chunk_of(at.decay.0 as usize + h * gw)),
+                gate: leaf_chunk(pos, 2 * l.gate as u64 + 1, chunk_of(at.gate.0 as usize + h * hd)),
                 out: leaf_bytes(pos, 2 * self.out_rank as u64),
             }
         }
@@ -4262,9 +4328,10 @@ mod recur_tests {
         (0..64u32).map(|s| *blake3::hash(&s.to_le_bytes()).as_bytes())
     }
 
-    const GDA: Cfg = Cfg { kda: false, bounded: false, positive: false, other_kind: false, reset: false, fake_k: false, zero_out: false, bad_ckpt: false, fused_dt: false, spike_o: false, big_beta: false, growing_decay: false, huge_v: false };
-    const KINDS: [Cfg; 5] = [
+    const GDA: Cfg = Cfg { kda: false, bounded: false, positive: false, other_kind: false, reset: false, fake_k: false, zero_out: false, bad_ckpt: false, fused_dt: false, spike_o: false, big_beta: false, growing_decay: false, huge_v: false, packed: false, other_gate: false };
+    const KINDS: [Cfg; 6] = [
         GDA,
+        Cfg { packed: true, ..GDA },
         Cfg { kda: true, ..GDA },
         Cfg { kda: true, fused_dt: true, ..GDA },
         Cfg { kda: true, bounded: true, ..GDA },
@@ -4282,6 +4349,24 @@ mod recur_tests {
             }
             assert!(segs.iter().all(|&b| b));
         }
+    }
+
+    #[test]
+    fn the_output_gate_of_another_kind_is_refused() {
+        for c in KINDS {
+            let rt = build(Cfg { other_gate: true, ..c });
+            for s in seeds() {
+                assert_eq!(rt.check(&s), Err(Fail::Mismatch), "kda {} packed {}", c.kda, c.packed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_merged_layer_naming_separate_products_is_refused() {
+        let links = build(Cfg { packed: true, ..GDA }).links;
+        assert!(links.outputs().is_some());
+        assert_eq!(RecurLinks { gate: links.gate + 1, ..links }.outputs(), None);
+        assert_eq!(RecurLinks { decay: links.decay + 1, ..links }.outputs(), None);
     }
 
     #[test]

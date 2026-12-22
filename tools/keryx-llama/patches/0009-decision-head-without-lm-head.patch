@@ -1,8 +1,8 @@
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 542e150cb..3242a8e62 100644
+index c01e9fca1adabc3258354cffdfe3a935c9652d44..06607bc4558c1743a79a46167584251829b677e4 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -231,6 +231,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+@@ -242,6 +242,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
          cb(embd, "result_embd_proj", -1);
          res->t_embd = embd;
          ggml_build_forward_expand(gf, embd);

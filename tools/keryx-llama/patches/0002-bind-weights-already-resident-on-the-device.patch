@@ -1,5 +1,5 @@
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 83c8c042b..f059da6a6 100644
+index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..0ced20b005cc57f267a7bbc2597feb7c43cceecf 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1879,6 +1879,11 @@ bool llama_model_loader::load_all_data(
@@ -15,7 +15,7 @@ index 83c8c042b..f059da6a6 100644
  
          if (from_mapping) {
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index e2db7395b..50b88a246 100644
+index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..50b88a2460dbdb2003106997fe201b978d135c91 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -15,6 +15,7 @@
@@ -36,7 +36,7 @@ index e2db7395b..50b88a246 100644
      bool check_tensors;
      bool no_alloc;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f06ea2ec0..ff9d30f49 100644
+index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..2458d5c81faf9d85fbafab6e807bb25731692f13 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -27,6 +27,21 @@
@@ -61,7 +61,7 @@ index f06ea2ec0..ff9d30f49 100644
  #include <cfloat>
  #include <cstdint>
  #include <cstdlib>
-@@ -2065,7 +2080,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2096,7 +2111,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                  }
              } else {

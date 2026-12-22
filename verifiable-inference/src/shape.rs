@@ -8,6 +8,8 @@ pub const ANSWER_BYTES_PER_POSITION: u32 = 10;
 pub const MAX_ANSWER_BYTES_PER_TOKEN: u32 = 32;
 /// Positions a trace commits, at most: the largest context of the lineup.
 pub const MAX_TRACE_POSITIONS: u32 = 131_072;
+/// The same from the H19 lineup.
+pub const MAX_TRACE_POSITIONS_H19: u32 = 262_144;
 
 /// Prompt positions a trace must commit for a prompt of `prompt_len` bytes.
 pub fn min_prompt_positions(prompt_len: u32) -> u32 {
@@ -27,9 +29,14 @@ pub fn max_answer_len(max_tokens: u32) -> u64 {
 /// Whether a commitment of `n_prompt` prompt positions and `n_pos` positions in total fits a
 /// prompt of `prompt_len` bytes and an answer of `answer_len` bytes under `max_tokens`.
 pub fn shape_ok(prompt_len: u32, answer_len: u32, max_tokens: u32, n_prompt: u32, n_pos: u32) -> bool {
+    shape_ok_within(MAX_TRACE_POSITIONS, prompt_len, answer_len, max_tokens, n_prompt, n_pos)
+}
+
+/// [`shape_ok`] for a trace of `max_positions` at most.
+pub fn shape_ok_within(max_positions: u32, prompt_len: u32, answer_len: u32, max_tokens: u32, n_prompt: u32, n_pos: u32) -> bool {
     n_prompt > 0
         && n_pos >= n_prompt
-        && n_pos <= MAX_TRACE_POSITIONS
+        && n_pos <= max_positions
         && n_pos - n_prompt <= max_tokens
         && n_prompt >= min_prompt_positions(prompt_len)
         && n_pos - n_prompt >= min_generated_positions(answer_len, max_tokens)
@@ -76,5 +83,7 @@ mod tests {
         assert!(!shape_ok(0, 100, 64, 1, 66), "more generated positions than the budget");
         assert!(shape_ok(0, 100, 64, MAX_TRACE_POSITIONS - 64, MAX_TRACE_POSITIONS));
         assert!(!shape_ok(0, 100, 64, MAX_TRACE_POSITIONS - 63, MAX_TRACE_POSITIONS + 1), "past the largest context");
+        assert!(shape_ok_within(MAX_TRACE_POSITIONS_H19, 0, 100, 64, MAX_TRACE_POSITIONS_H19 - 64, MAX_TRACE_POSITIONS_H19));
+        assert!(!shape_ok_within(MAX_TRACE_POSITIONS_H19, 0, 100, 64, MAX_TRACE_POSITIONS_H19, MAX_TRACE_POSITIONS_H19 + 1));
     }
 }

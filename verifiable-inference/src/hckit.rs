@@ -196,7 +196,7 @@ impl HcTier {
                 moe: None,
                 attn: None,
                 recur: None,
-                hc: Some(hc), dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
+                hc: Some(hc), hcg: None, dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
             };
             entries.push(base(format!("blk.{l}"), manifest::ROLE_LAYER, 0, 0, 0, 0, 0, 0, Chain::Layer(ll)));
         }
@@ -220,7 +220,7 @@ impl HcTier {
     }
 
     pub fn chain_ctx(&self) -> ChainCtx {
-        ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
+        ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0,
             n_layers: N_LAYERS as u32,
             layer_base: LAYERS as u32,
             embd_entry: EMBD as u32,
@@ -713,7 +713,14 @@ mod moe_tests {
         sqrt_softplus: bool,
         /// The experts are combined with sigmoid weights whatever the manifest says.
         sigmoid_weights: bool,
+        /// Gated streams, softmax routing and a gated shared expert (not a fault).
+        gated: bool,
+        /// The shared expert joins without its gate.
+        ungated_shexp: bool,
     }
+
+    /// Inputs of the up product of a gated mix.
+    const RANK: usize = 64;
 
     struct Kit {
         weights: Vec<u8>,
@@ -725,6 +732,8 @@ mod moe_tests {
         pos: Position,
         trace_root: Hash,
         offs: [usize; 5],
+        /// Shared expert gate of a gated layer.
+        gate_off: Option<usize>,
         ids: Vec<u32>,
         /// Bytes per router weight.
         rw: usize,
@@ -777,11 +786,13 @@ mod moe_tests {
         let base_off = push(bytes(&base));
         let exps_off = push(q8_0_rows(40, E * D, D, 0.004));
         let shexp_off = push(q8_0_rows(41, D, D, 0.004));
+        let gate_w = vecf(6, D, 0.02);
+        let gate_off = push(bytes(&gate_w));
         let chunk_leaves: Vec<Hash> = weights.chunks_exact(32).map(|c| *blake3::hash(c).as_bytes()).collect();
 
         let none = manifest::NONE;
         let scale = [0.5f32, 0.4, 0.6];
-        let moe = manifest::MoeLinks { down_exps: 1, router: 5, probs_bias: 6, w_scale: W_SCALE.to_bits(), ffn_norm: 7, gate_exps: 3, shexp_gate: none, gating: if f.sqrt_softplus { manifest::GATING_SQRT_SOFTPLUS } else { 0 } };
+        let moe = manifest::MoeLinks { down_exps: 1, router: 5, probs_bias: if f.gated { none } else { 6 }, w_scale: W_SCALE.to_bits(), ffn_norm: 7, gate_exps: 3, shexp_gate: if f.gated { 11 } else { none }, gating: if f.sqrt_softplus { manifest::GATING_SQRT_SOFTPLUS } else { 0 } };
         let hc = manifest::HcLinks {
             attn_fn: 4,
             ffn_fn: 4,
@@ -797,6 +808,7 @@ mod moe_tests {
             prev_scale: [0; 3],
             prev_base: manifest::NONE,
         };
+        let hcg = manifest::HcgLinks { n_hc: N_HC as u32, attn_down: 4, attn_up: 10, attn_norm: 7, ffn_down: 4, ffn_up: 10, ffn_norm: 7 };
         let q = quant::Q8_0;
         let entries = vec![
             entry("blk.0.attn_output.weight", manifest::ROLE_PRODUCT, q, D, D, 1, 0, 0, 0, Chain::None),
@@ -809,8 +821,10 @@ mod moe_tests {
             entry("blk.0.ffn_norm.weight", manifest::ROLE_NORM, 0, D, 1, 1, norm_off, 4 * D, 4 * D, Chain::None),
             entry("blk.0.hc_ffn_base.weight", manifest::ROLE_NORM, 0, N_MIX, 1, 1, base_off, 4 * N_MIX, 4 * N_MIX, Chain::None),
             entry("blk.0", manifest::ROLE_LAYER, 0, 0, 0, 0, 0, 0, 0, Chain::Layer(LayerLinks {
-                layer: 0, proj: 0, down: 2, post_attn: none, post_ffn: none, scale: none, moe: Some(moe), attn: None, recur: None, hc: Some(hc), dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
+                layer: 0, proj: 0, down: 2, post_attn: none, post_ffn: none, scale: none, moe: Some(moe), attn: None, recur: None, hc: (!f.gated).then_some(hc), hcg: f.gated.then_some(hcg), dsa: None, comp: None, engram: None, looped: None, rel: None, split: None,
             })),
+            entry("blk.0.hc_ffn_up.weight", manifest::ROLE_PRODUCT, q, RANK, K_HC, 1, 0, 0, 0, Chain::None),
+            entry("blk.0.ffn_gate_inp_shexp.weight", manifest::ROLE_ROUTER, 0, D, 1, 1, gate_off, 4 * D, 4 * D, Chain::None),
         ];
         let entry_leaves: Vec<Hash> = entries.iter().map(|b| Entry::leaf(b)).collect();
         let np = 5u64;
@@ -821,32 +835,38 @@ mod moe_tests {
             n_entries: entries.len() as u64,
             n_products: np,
         };
-        let ctx = ChainCtx { recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
+        let ctx = ChainCtx { output_role_feed: false, recur_out_f16: false, n_sel: 0, n_comp: 0, n_engram: 0, n_moe_out: 0, n_layers: 1, layer_base: 9, embd_entry: 0, eps: EPS, embd_scale: 1.0, trim_last: false, n_used: U as u32, n_attn: 0, n_recur: 0, seq_heads: 0 };
 
         // FFN half of the layer: streams after attention, their mix, then the routed FFN.
         let r: Vec<f32> = vecf(3, N_HC * D, 2.0);
-        let mixes = vecf(4, N_MIX, 3.0);
-        let mix = chain::hc_mix(&mixes, &scale, &base, N_HC, ITERS, HC_EPS as f64).unwrap();
+        let mixes = vecf(4, if f.gated { RANK + N_HC } else { N_MIX }, 3.0);
+        let mix = chain::hc_mix(&vecf(4, N_MIX, 3.0), &scale, &base, N_HC, ITERS, HC_EPS as f64).unwrap();
         let xin: Vec<f32> = (0..D).map(|j| (0..N_HC).map(|s| mix.pre[s] * r[s * D + j] as f64).sum::<f64>() as f32).collect();
         let v = chain::rms_norm(&xin, &norm_w, EPS);
         let router_in: Vec<f64> = if f.scores_off_input { vecf(31, D, 1.0).iter().map(|&a| a as f64).collect() } else { v.clone() };
         let scores: Vec<f32> = (0..E).map(|e| router[e * D..(e + 1) * D].iter().zip(&router_in).map(|(&w, &x)| w as f64 * x).sum::<f64>() as f32).collect();
-        let sel: Vec<f64> = scores.iter().zip(&bias).map(|(&s, &b)| 1.0 / (1.0 + (-(s as f64)).exp()) + b as f64).collect();
+        let sel: Vec<f64> = scores.iter().zip(&bias).map(|(&s, &b)| if f.gated { s as f64 } else { 1.0 / (1.0 + (-(s as f64)).exp()) + b as f64 }).collect();
         let mut ids: Vec<u32> = (0..E as u32).collect();
         ids.sort_by(|&a, &b| sel[b as usize].total_cmp(&sel[a as usize]));
         ids.truncate(U);
         let gating = if f.sqrt_softplus && !f.sigmoid_weights { manifest::GATING_SQRT_SOFTPLUS } else { 0 };
-        let w = route_weights_gated(&scores, Some(&bias), &ids, if f.unscaled { 1.0 } else { W_SCALE as f64 }, gating).unwrap();
+        let w = route_weights_gated(&scores, (!f.gated).then_some(&bias[..]), &ids, if f.unscaled { 1.0 } else { W_SCALE as f64 }, gating).unwrap();
         let row_dot = |off: usize, x: &[u8]| crate::dot::canonical_dot(q, &weights[off..off + RB], D, x, q8::MMVQ).unwrap().y_hat as f32;
         let qx = |v: Vec<f32>| q8_1_row(&v.iter().map(|&a| a as f64).collect::<Vec<_>>());
         let xs: Vec<Vec<u8>> = (0..U).map(|s| qx(vecf(50 + s as u64, D, 1.0))).collect();
         let x_sh = qx(vecf(60, D, 1.0));
         let ys: Vec<Vec<f32>> = (0..U).map(|s| (0..D).map(|j| row_dot(exps_off + (ids[s] as usize * D + j) * RB, &xs[s])).collect()).collect();
         let sh: Vec<f32> = (0..D).map(|j| row_dot(shexp_off + j * RB, &x_sh)).collect();
-        let o: Vec<f64> = (0..D).map(|j| sh[j] as f64 + w.iter().zip(&ys).map(|(a, y)| a * y[j] as f64).sum::<f64>()).collect();
+        let g_sh = if f.gated && !f.ungated_shexp { 1.0 / (1.0 + (-gate_w.iter().zip(&v).map(|(&w, &x)| w as f64 * x).sum::<f64>()).exp()) } else { 1.0 };
+        let o: Vec<f64> = (0..D).map(|j| sh[j] as f64 * g_sh + w.iter().zip(&ys).map(|(a, y)| a * y[j] as f64).sum::<f64>()).collect();
         let out: Vec<f32> = (0..N_HC)
             .flat_map(|dst| (0..D).map(move |j| (dst, j)))
-            .map(|(dst, j)| (mix.post[dst] * o[j] + (0..N_HC).map(|src| mix.comb[dst + N_HC * src] * r[src * D + j] as f64).sum::<f64>()) as f32)
+            .map(|(dst, j)| {
+                if f.gated {
+                    return (r[dst * D + j] as f64 + crate::hcg::stream_weight(mixes[RANK + dst], N_HC) * o[j]) as f32;
+                }
+                (mix.post[dst] * o[j] + (0..N_HC).map(|src| mix.comb[dst + N_HC * src] * r[src * D + j] as f64).sum::<f64>()) as f32
+            })
             .collect();
         let mut y_exps: Vec<u8> = ys.iter().flat_map(|y| bytes(y)).collect();
         if f.expert_bump {
@@ -885,6 +905,7 @@ mod moe_tests {
             pos: Position { tok: 7, leaves, hashes },
             trace_root,
             offs: [router_off, bias_off, base_off, exps_off, shexp_off],
+            gate_off: f.gated.then_some(gate_off),
             rw,
             ids,
         }
@@ -922,6 +943,23 @@ mod moe_tests {
             let row = d[3] % E as u64;
             let ids_chunk = leaf_chunk(&self.pos, 3, (U * D * 4 / B3_CHUNK) as u64);
             let [router_off, bias_off, base_off, ..] = self.offs;
+            let moe = Some(Box::new(HcMoe {
+                scores: leaf_bytes(&self.pos, chain::router_leaf(np, 1, 0)),
+                bias: if self.gate_off.is_some() { Default::default() } else { (self.eo(6), self.range(bias_off, 4 * E)) },
+                ids: ExpertIds { chunk: ids_chunk.chunk, chunk_path: ids_chunk.chunk_path },
+                slots: (0..U as u64).map(|sl| leaf_chunk(&self.pos, 3, sl * per + jc)).collect(),
+                router_row: (self.eo(5), self.range(router_off + row as usize * self.rw * D, self.rw * D)),
+                gate: self.eo(3),
+                x: leaf_bytes(&self.pos, 6),
+            }));
+            let o = leaf_chunk(&self.pos, 5, jc);
+            let (src, add) = match self.gate_off {
+                Some(off) => (
+                    if s == 0 { first } else { streams.swap_remove(s as usize - 1) },
+                    ResidAdd::Hcg(Box::new(crate::opening::HcgAdd { o, up: self.eo(10), inject: leaf_chunk(&self.pos, 9, 0), moe, shexp_gate: Some((self.eo(11), self.range(off, 4 * D))) })),
+                ),
+                None => (first, ResidAdd::Hc(Box::new(HcAdd { o, streams, mixes: leaf_bytes(&self.pos, 9), base: (self.eo(8), self.range(base_off, 4 * N_MIX)), moe }))),
+            };
             Some(ResidPoint {
                 n_ubatch: 1,
                 tok: 7,
@@ -930,22 +968,8 @@ mod moe_tests {
                 layer: self.eo(9),
                 product: self.eo(2),
                 dst: leaf_chunk(&self.pos, chain::resid_leaf(np, 0, Resid::Out), s * per + jc),
-                src: ResidSrc::Chunk(first),
-                add: ResidAdd::Hc(Box::new(HcAdd {
-                    o: leaf_chunk(&self.pos, 5, jc),
-                    streams,
-                    mixes: leaf_bytes(&self.pos, 9),
-                    base: (self.eo(8), self.range(base_off, 4 * N_MIX)),
-                    moe: Some(Box::new(HcMoe {
-                        scores: leaf_bytes(&self.pos, chain::router_leaf(np, 1, 0)),
-                        bias: (self.eo(6), self.range(bias_off, 4 * E)),
-                        ids: ExpertIds { chunk: ids_chunk.chunk, chunk_path: ids_chunk.chunk_path },
-                        slots: (0..U as u64).map(|sl| leaf_chunk(&self.pos, 3, sl * per + jc)).collect(),
-                        router_row: (self.eo(5), self.range(router_off + row as usize * self.rw * D, self.rw * D)),
-                        gate: self.eo(3),
-                        x: leaf_bytes(&self.pos, 6),
-                    })),
-                })),
+                src: ResidSrc::Chunk(src),
+                add,
             })
         }
 
@@ -984,6 +1008,28 @@ mod moe_tests {
             n += 1;
         }
         assert!(n > 20, "{n}");
+    }
+
+    #[test]
+    fn a_gated_shared_expert_passes_and_its_gate_is_checked() {
+        let k = build(Fault { gated: true, ..Default::default() });
+        let mut n = 0;
+        for s in 0..256u32 {
+            let seed = *blake3::hash(&s.to_le_bytes()).as_bytes();
+            let Some(op) = k.piece(&seed) else { continue };
+            verify_resid_opening(&k.tier, &k.ctx, &k.resp(), &seed, &op).unwrap_or_else(|e| panic!("seed {s}: {e:?}"));
+            assert_eq!(ResidOpening::decode(&op.encode()).as_ref(), Some(&op));
+            let mut bare = op.clone();
+            let ResidAdd::Hcg(h) = &mut bare.resid.add else { unreachable!() };
+            h.shexp_gate = None;
+            assert_eq!(verify_resid_opening(&k.tier, &k.ctx, &k.resp(), &seed, &bare), Err(Fail::Shape));
+            n += 1;
+        }
+        assert!(n > 20, "{n}");
+        for fault in [Fault { ungated_shexp: true, ..Default::default() }, Fault { expert_bump: true, ..Default::default() }, Fault { unscaled: true, ..Default::default() }] {
+            let v = build(Fault { gated: true, ..fault }).verdicts();
+            assert!(!v.is_empty() && v.iter().all(|r| *r == Err(Fail::Mismatch)), "{v:?}");
+        }
     }
 
     #[test]
