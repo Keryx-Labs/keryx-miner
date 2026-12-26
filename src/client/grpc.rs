@@ -183,6 +183,14 @@ fn attribute_strike(
     Some(StrikeCause::Elsewhere)
 }
 
+/// Whether the node's error for a submitted AiResponse means it already holds the response:
+/// in its mempool or accepted on chain. Refusals can contain "already" too ("the request is
+/// already closed, unknown, ...", "already has the maximum number of pending AiResponses");
+/// those must stay in the retry path.
+fn response_already_held(error: &str) -> bool {
+    error.contains("already in the mempool") || error.contains("already accepted by the consensus")
+}
+
 /// Records that this instance answered `request_hash` with `response_txid` (FIFO-bounded).
 fn record_served_request(
     served: &mut std::collections::HashMap<String, String>,
@@ -3810,9 +3818,9 @@ impl KeryxdHandler {
                                 self.ai_response_inflight.remove(&txid);
                                 info!("Inference: AiResponse accepted by the mempool");
                             }
-                            (Some(txid), Some(e)) if (e.contains(&txid) && e.contains("already")) || e.contains("same responder") => {
+                            (Some(txid), Some(e)) if response_already_held(&e) => {
                                 self.ai_response_inflight.remove(&txid);
-                                info!("Inference: AiResponse already known to the node — done");
+                                info!("Inference: AiResponse already known to the node — done ({})", e);
                             }
                             (Some(txid), Some(e)) => {
                                 let attempts = self.ai_response_inflight.get(&txid).map(|(_, a, _)| *a).unwrap_or(1);
@@ -4179,6 +4187,26 @@ mod tests {
         let raw = br#"KRX:AI:1:{"m":"glm-4-9b-0414","p":"hi","n":999999}"#;
         let (_, prompt, max_tokens) = super::KeryxdHandler::parse_krx_ai_payload(raw).unwrap();
         assert_eq!((prompt.as_str(), max_tokens as u64), ("hi", super::MAX_KRX_AI_TOKENS));
+    }
+
+    /// The error texts are those of keryx-node (mining/errors/src/mempool.rs), as wrapped by its RPC.
+    #[test]
+    fn only_a_held_response_ends_the_submission() {
+        let rpc = |reason: &str| format!("Rejected transaction bb90: {}", reason);
+        for held in [
+            "transaction bb90 was already accepted by the consensus",
+            "transaction bb90 is already in the mempool",
+            "an AiResponse for request 99c6 by the same responder is already in the mempool",
+        ] {
+            assert!(super::response_already_held(&rpc(held)), "{held}");
+        }
+        for refused in [
+            "the AiResponse for request 99c6 was refused: the request is already closed, unknown, or not sealed to this responder",
+            "request 99c6 already has the maximum number of pending AiResponses",
+            "the AiResponse for request 99c6 is not awaited from its responder",
+        ] {
+            assert!(!super::response_already_held(&rpc(refused)), "{refused}");
+        }
     }
 
     #[test]
