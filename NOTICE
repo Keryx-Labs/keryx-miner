@@ -1,0 +1,24 @@
+Keryx Miner
+Copyright 2026 Keryx Labs and contributors
+
+Keryx Miner is a modified version of kaspa-miner
+(https://github.com/tmrlvi/kaspa-miner), by Elichai Turkel, Tomer Levy (tmrlvi)
+and contributors, licensed under MIT/Apache-2.0. The parts that come from
+kaspa-miner remain available under the Apache License, Version 2.0 (see
+LICENSE-APACHE). The files have been changed by Keryx Labs: proof of work,
+inference engine, pool protocol and packaging. The history of this repository
+lists every contributor up to v0.6.5.
+
+From v0.6.6 onwards, the packages are distributed under the Keryx Miner Binary
+License (see LICENSE).
+
+The packages also contain:
+
+- llama.cpp / ggml, modified, under the MIT license
+- Rust crates under permissive licenses
+  Both are covered by THIRD-PARTY-LICENSES.txt.
+- libcudart, libcublas and libcublasLt from the NVIDIA CUDA Toolkit, under the
+  NVIDIA CUDA Toolkit End User License Agreement
+  (https://docs.nvidia.com/cuda/eula/index.html)
+- libgomp (Linux packages), from GCC, under GPL-3.0 with the GCC Runtime Library
+  Exception, unmodified (https://gcc.gnu.org)

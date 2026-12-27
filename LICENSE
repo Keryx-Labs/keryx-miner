@@ -1,0 +1,52 @@
+KERYX MINER BINARY LICENSE
+Version 1.0, December 2026
+
+Copyright 2026 Keryx Labs. All rights reserved.
+
+This license covers the Keryx Miner packages published by Keryx Labs from
+version 0.6.6 onwards (the "Software"). By using the Software you accept it.
+
+1. What you may do
+   You may, free of charge, download the Software and run it on any machine you
+   own, rent or manage, for personal or commercial mining on the Keryx network
+   and its test networks. You may make the copies this requires, backups
+   included.
+
+2. What you may not do
+   Without prior written permission from Keryx Labs, you may not:
+   a) publish, mirror, sell, rent or sublicense the Software, or include it in
+      another product or package. Linking to the official release page or its
+      files is allowed;
+   b) modify the Software, or distribute a modified version of it;
+   c) decompile, disassemble or otherwise reverse engineer the Software, or
+      extract its kernels or other components to use them elsewhere;
+   d) remove or change its notices, or present it as your own work;
+   e) use the name Keryx or its logos in a way that suggests a version or a
+      product is official when it is not.
+
+3. Exceptions
+   Section 2 does not apply where the law grants you a right that a license
+   cannot take away. Good-faith security research is allowed, provided the
+   findings are reported privately as described in SECURITY.md and are not used
+   against the network or its users.
+
+4. Third-party components
+   The Software contains components under their own licenses, listed in NOTICE
+   and THIRD-PARTY-LICENSES.txt. Those licenses govern these components, and
+   nothing here restricts the rights they give you. Source code previously
+   published by Keryx Labs keeps the license it was published under.
+
+5. Termination
+   This license ends automatically if you break it. You must then stop using the
+   Software and delete your copies.
+
+6. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NON-INFRINGEMENT.
+
+7. Limitation of liability
+   TO THE EXTENT PERMITTED BY LAW, KERYX LABS AND ITS CONTRIBUTORS ARE NOT LIABLE
+   FOR ANY DAMAGE ARISING FROM THE SOFTWARE OR ITS USE, INCLUDING LOST REWARDS,
+   LOST FUNDS OR KEYS, SERVICE STRIKES, DOWNTIME AND HARDWARE DAMAGE. SUPPLIERS OF
+   THE THIRD-PARTY COMPONENTS ARE NOT LIABLE EITHER.

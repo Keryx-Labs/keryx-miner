@@ -8,7 +8,7 @@ Proof of work is **PoM — Proof of Model**: every nonce walks the weights of th
 
 ## Precompiled Binaries
 
-Download the latest release from the [Releases page](https://github.com/Keryx-Labs/keryx-miner/releases). Each release ships three packages, built by CI from the tagged source:
+Download the latest release from the [Releases page](https://github.com/Keryx-Labs/keryx-miner/releases). Each release ships three packages:
 
 | Package | For |
 |---------|-----|
@@ -20,33 +20,11 @@ Every package carries native CUDA kernels for **every GPU from Turing to Blackwe
 
 ---
 
-## Build from Source
+## Source Code
 
-### Requirements
+This repository distributes the precompiled releases. The source of the versions up to v0.6.5 stays available in its history and under the matching tags; later versions are published as binaries only.
 
-- Rust + Cargo ([rustup.rs](https://rustup.rs/))
-- `protoc` (`protobuf-compiler`), `cmake`, `git` (the inference engine builds llama.cpp from source)
-- **CUDA toolkit 12.8 or newer** (releases use 12.9) with a host compiler it supports (Ubuntu 22.04 / GCC 11 works out of the box). `nvcc` is mandatory: `build.rs` compiles the PoM mining kernel into a PTX ladder and builds the inference engine. A 12.2 toolkit builds too with `KERYX_LLAMA_ARCHS="70;75;80;86;89;90"`, but the engine then has no Blackwell kernels and an RTX 50 is refused at startup by the engine check.
-
-### Build
-
-```bash
-git clone https://github.com/Keryx-Labs/keryx-miner.git
-cd keryx-miner
-cargo build --release
-```
-
-`nvcc` must be on your `PATH` (or set `NVCC=/path/to/nvcc`); the toolkit root is derived from it. Produces three files in `target/release/`, which must stay together: `keryx-miner`, `libkeryxcuda.so` (the mining plugin) and `libkeryx-llama.so` (the inference engine, loaded at runtime).
-
-The first build clones and compiles llama.cpp for every supported GPU generation (long; cached under `target/`, near no-op afterwards). For a faster development build on one card, restrict the list, e.g. `KERYX_LLAMA_ARCHS="86" cargo build --release` for an RTX 30xx. `KERYX_LLAMA_SKIP=1` skips the engine build entirely; a prebuilt `libkeryx-llama.so` must then sit next to the binary.
-
-Windows builds the same way with the CUDA toolkit and Visual Studio 2022 installed; see `.github/workflows/release.yml` for the exact steps the releases use.
-
-### Runtime libraries
-
-The engine links `libcudart.so.12`, `libcublas.so.12` and `libcublasLt.so.12` from the toolkit you built with. The binary and the engine look for them **next to themselves first**, so copy the three files from `$CUDA_PATH/targets/x86_64-linux/lib/` into `target/release/` (this is what the release packages do), or keep the toolkit's library directory on the system library path. Mining itself needs only `libcuda.so.1`, which comes with the driver.
-
-The two prebuilt PoM fatbins are committed to the repo and embedded as they are; regenerate them only if you change `cuda/pom_mine.cu` (see [cuda/README.md](cuda/README.md)).
+Bug reports and suggestions are welcome on [Discord](https://discord.gg/U9eDmBUKTF). For a vulnerability, follow [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -80,7 +58,7 @@ One tier, one model. The flag you pick decides which model your GPU must hold, a
 | `--max` | GLM-5.3-Flash | IQ2_XXS | 96 GB+ |
 | `--very-max` | DeepSeek-V4.1-Flash | IQ2_XXS | 141 GB+ |
 
-This is the First Contact lineup. Until First Contact activates on the network, the previous lineup applies (see `--help`). Two tiers also read lookup tables from host memory, on top of the VRAM above: `--ultra` (Qwen4 n-gram table) needs about 24 GB of free system RAM, and `--very-max` (DeepSeek Engram tables) about 120 GB.
+Two tiers also read lookup tables from host memory, on top of the VRAM above: `--ultra` (Qwen4 n-gram table) needs about 24 GB of free system RAM, and `--very-max` (DeepSeek Engram tables) about 120 GB.
 
 Tiers are **not cumulative**: each one serves exactly one model, and a card that cannot hold the model you asked for falls back to a tier it can actually serve.
 
@@ -139,22 +117,13 @@ If the miner still downloads a model although the folder is there, check your ti
 
 Escrow claim state lives in two files next to the miner: `escrow_state.json`, a snapshot rewritten every 10 minutes (and on shutdown), and `escrow_state.journal`, an append-only log of every change since that snapshot, synced within 2 seconds. On start the snapshot is loaded and the journal replayed, so a crash loses at most the last 2 seconds of claims. Both files are written through a same-directory temporary file and atomically installed; an unreadable key or a malformed snapshot stops escrow initialization without replacing the existing files.
 
-On HiveOS, the durable files live outside the replaceable miner package, under `/hive/miners/custom/keryx-miner-state/` (`escrow.key`, `escrow_state.json`, `escrow_state.journal`), with directory mode `0700`.
+On HiveOS, the durable files live outside the replaceable miner package, under `/hive/miners/custom/keryx-miner-state/` (`escrow.key`, `escrow_state.json`, `escrow_state.journal`), with directory mode `0700`. See [docs/hiveos.md](docs/hiveos.md) before upgrading a rig.
 
 ### All options
 
 ```bash
 ./keryx-miner --help
 ```
-
-### Block celebration
-
-Block celebration is excluded from default builds so its native audio dependency does not affect release portability. To include it, build with `--features block-celebration`, then pass `--block-celebration` when starting the miner. Both opt-ins are required; animation and sound start disabled otherwise.
-
-When enabled in the terminal UI, it displays a short coin animation and plays a sound on the miner host after a locally mined block is accepted. Press `B` to toggle the animation and `M` to mute or enable the sound independently during the session. If the host has no audio device, mining continues without sound.
-
-The embedded sound is a trimmed adaptation of "Coin Drop" by Universfield under the Pixabay Content License. See `assets/coin-sound-LICENSE.txt` for details.
-
 
 ---
 
@@ -163,6 +132,14 @@ The embedded sound is a trimmed adaptation of "Coin Drop" by Universfield under 
 * **Website:** [keryx-labs.com](https://keryx-labs.com)
 * **X (Twitter):** [@Keryx_Labs](https://x.com/Keryx_Labs)
 * **Discord:** [Join the Community](https://discord.gg/U9eDmBUKTF)
+
+---
+
+## License
+
+From v0.6.6, the packages are free to use for mining, under the [Keryx Miner Binary License](LICENSE): no redistribution, modification or reverse engineering. The source already published here keeps its MIT/Apache-2.0 license.
+
+Keryx Miner is derived from [kaspa-miner](https://github.com/tmrlvi/kaspa-miner); the original license is in [LICENSE-APACHE](LICENSE-APACHE), credits and third-party licenses are in [NOTICE](NOTICE) and [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
 
 ---
 
