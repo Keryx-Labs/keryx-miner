@@ -27,7 +27,8 @@ version 0.6.6 onwards (the "Software"). By using the Software you accept it.
 3. Exceptions
    Section 2 does not apply where the law grants you a right that a license
    cannot take away. Good-faith security research is allowed, provided the
-   findings are reported privately as described in SECURITY.md and are not used
+   findings are reported privately through
+   https://github.com/Keryx-Labs/keryx-miner/security/advisories and are not used
    against the network or its users.
 
 4. Third-party components

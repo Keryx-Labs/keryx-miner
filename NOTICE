@@ -17,8 +17,8 @@ The packages also contain:
 - llama.cpp / ggml, modified, under the MIT license
 - Rust crates under permissive licenses
   Both are covered by THIRD-PARTY-LICENSES.txt.
-- libcudart, libcublas and libcublasLt from the NVIDIA CUDA Toolkit, under the
-  NVIDIA CUDA Toolkit End User License Agreement
+- The CUDA runtime, cuBLAS and (Windows) cuRAND libraries from the NVIDIA CUDA
+  Toolkit, under the NVIDIA CUDA Toolkit End User License Agreement
   (https://docs.nvidia.com/cuda/eula/index.html)
 - libgomp (Linux packages), from GCC, under GPL-3.0 with the GCC Runtime Library
   Exception, unmodified (https://gcc.gnu.org)
